@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -21,35 +21,57 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/config"
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/debugtools"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/email"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/llm"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/ratelimit"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/reranker"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/retriever"
-	"github.com/exTerEX/zotero-arxiv-daily/go/zotero"
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/zotero"
 )
 
+const affiliationWorkers = 6
+
+// Executor orchestrates Zotero sync, preprint retrieval, reranking, summarization, and email delivery.
 type Executor struct {
-	cfg         *config.Config
-	httpClient  *http.Client
-	llmClient   *llm.Client
-	zotClient   *zotero.Client
-	reranker    *reranker.Reranker
-	includeRegs []*regexp.Regexp
-	ignoreRegs  []*regexp.Regexp
+	cfg           *config.Config
+	httpClient    *http.Client
+	affHTTPClient *http.Client
+	llmClient     *llm.Client
+	zotClient     *zotero.Client
+	reranker      *reranker.Reranker
+	includeRegs   []*regexp.Regexp
+	ignoreRegs    []*regexp.Regexp
 }
 
+// New constructs an Executor sharing a pooled HTTP transport across clients.
 func New(cfg *config.Config) (*Executor, error) {
-	var llmOpts []llm.Option
+	transport := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+	}
+	affHTTPClient := &http.Client{
+		Transport: transport,
+		Timeout:   15 * time.Second,
+	}
+	llmHTTPClient := &http.Client{
+		Transport: transport,
+		Timeout:   120 * time.Second,
+	}
+
+	llmOpts := []llm.Option{llm.WithHTTPClient(llmHTTPClient)}
 	if cfg.LLM.RateLimit.RPM > 0 || cfg.LLM.RateLimit.TPM > 0 || cfg.LLM.RateLimit.RPD > 0 {
 		llmLimiter := ratelimit.New("LLM", ratelimit.Config{
 			RPM: cfg.LLM.RateLimit.RPM,
@@ -58,19 +80,10 @@ func New(cfg *config.Config) (*Executor, error) {
 		})
 		llmOpts = append(llmOpts, llm.WithRateLimiter(llmLimiter))
 	}
-	llmClient := llm.NewClient(cfg.LLM.API.Key, cfg.LLM.API.BaseURL, llmOpts...)
+	baseURL := config.GeminiBaseURL()
+	llmClient := llm.NewClient(cfg.LLM.APIKey, baseURL, llmOpts...)
 
-	// Reranker client
-	rerankKey := cfg.Reranker.API.Key
-	if rerankKey == "" {
-		rerankKey = cfg.LLM.API.Key
-	}
-	rerankBase := cfg.Reranker.API.BaseURL
-	if rerankBase == "" {
-		rerankBase = cfg.LLM.API.BaseURL
-	}
-
-	var rerankOpts []llm.Option
+	rerankOpts := []llm.Option{llm.WithHTTPClient(llmHTTPClient)}
 	if cfg.Reranker.RateLimit.RPM > 0 || cfg.Reranker.RateLimit.TPM > 0 || cfg.Reranker.RateLimit.RPD > 0 {
 		rerankLimiter := ratelimit.New("Reranker", ratelimit.Config{
 			RPM: cfg.Reranker.RateLimit.RPM,
@@ -79,30 +92,29 @@ func New(cfg *config.Config) (*Executor, error) {
 		})
 		rerankOpts = append(rerankOpts, llm.WithRateLimiter(rerankLimiter))
 	}
-	rerankLLM := llm.NewClient(rerankKey, rerankBase, rerankOpts...)
+	rerankLLM := llm.NewClient(cfg.Reranker.APIKey, baseURL, rerankOpts...)
 
-	zotClient := zotero.NewClient(cfg.Zotero.UserID, cfg.Zotero.APIKey)
-	ranker := reranker.New(rerankLLM, cfg.Reranker.API.Model, cfg.Reranker.API.BatchSize)
+	zotClient := zotero.NewClient(cfg.Zotero.UserID, cfg.Zotero.APIKey, zotero.WithHTTPClient(httpClient))
+	ranker := reranker.New(rerankLLM, cfg.Reranker.Model, cfg.Reranker.BatchSize)
 
-	// Compile glob pattern regexes
 	includeRegs, err := compileGlobs(cfg.Zotero.IncludePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile include path patterns: %w", err)
 	}
-
 	ignoreRegs, err := compileGlobs(cfg.Zotero.IgnorePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile ignore path patterns: %w", err)
 	}
 
 	return &Executor{
-		cfg:         cfg,
-		httpClient:  &http.Client{Timeout: 15 * time.Second},
-		llmClient:   llmClient,
-		zotClient:   zotClient,
-		reranker:    ranker,
-		includeRegs: includeRegs,
-		ignoreRegs:  ignoreRegs,
+		cfg:           cfg,
+		httpClient:    httpClient,
+		affHTTPClient: affHTTPClient,
+		llmClient:     llmClient,
+		zotClient:     zotClient,
+		reranker:      ranker,
+		includeRegs:   includeRegs,
+		ignoreRegs:    ignoreRegs,
 	}, nil
 }
 
@@ -112,53 +124,42 @@ func compileGlobs(patterns []string) ([]*regexp.Regexp, error) {
 		if pat == "" {
 			continue
 		}
-		// Convert standard glob to regex
 		escaped := regexp.QuoteMeta(pat)
 		r := strings.ReplaceAll(escaped, "\\*\\*", ".*")
 		r = strings.ReplaceAll(r, "\\*", "[^/]*")
 		r = strings.ReplaceAll(r, "\\?", "[^/]")
 		reg, err := regexp.Compile("^" + r + "$")
 		if err != nil {
-			return nil, fmt.Errorf("invalid pattern '%s': %w", pat, err)
+			return nil, fmt.Errorf("invalid pattern %q: %w", pat, err)
 		}
 		regs = append(regs, reg)
 	}
 	return regs, nil
 }
 
+// Run executes the full weekly digest workflow.
 func (e *Executor) Run(ctx context.Context) error {
-	slog.Info("Starting workflow run")
+	slog.Info("Starting workflow run", "lookback_days", e.cfg.Executor.LookbackDays, "sources", e.cfg.Executor.Sources)
 
-	// 1. Fetch Zotero Corpus
+	// 1. Fetch Zotero corpus
 	rawCorpus, err := e.zotClient.FetchCorpus(ctx)
 	if err != nil {
 		return fmt.Errorf("zotero fetch failed: %w", err)
 	}
 
-	// Map public zotero.CorpusPaper to internal model.CorpusPaper
-	var corpus []model.CorpusPaper
-	for _, p := range rawCorpus {
-		corpus = append(corpus, model.CorpusPaper{
-			Title:     p.Title,
-			Abstract:  p.Abstract,
-			AddedDate: p.AddedDate,
-			Paths:     p.Paths,
-		})
-	}
-
-	// 2. Filter Zotero Corpus
-	corpus = e.filterCorpus(corpus)
+	// 2. Filter Zotero corpus by collection globs
+	corpus := e.filterCorpus(rawCorpus)
 	slog.Info("Filtered Zotero corpus", "fetched_count", len(rawCorpus), "filtered_count", len(corpus))
 
 	if len(corpus) == 0 {
 		slog.Warn("No Zotero papers found matching collection criteria. Cannot compute relevance scores.")
 		if e.cfg.Executor.SendEmpty {
-			return e.handleEmailSending(ctx, nil)
+			return e.handleEmailSending(nil)
 		}
 		return nil
 	}
 
-	// 3. Retrieve papers from all sources in parallel
+	// 3. Retrieve papers from all configured sources in parallel
 	var allPapers []model.Paper
 	var papersMu sync.Mutex
 	var wg sync.WaitGroup
@@ -170,9 +171,9 @@ func (e *Executor) Run(ctx context.Context) error {
 			defer wg.Done()
 			slog.Info("Starting paper retrieval", "source", src)
 
-			ret, err := retriever.Get(src, e.cfg)
+			ret, err := retriever.New(src, e.cfg, e.httpClient)
 			if err != nil {
-				errs <- fmt.Errorf("failed to get retriever %s: %w", src, err)
+				errs <- fmt.Errorf("failed to create retriever %s: %w", src, err)
 				return
 			}
 
@@ -201,7 +202,7 @@ func (e *Executor) Run(ctx context.Context) error {
 
 	slog.Info("Retrieved all papers", "total_count", len(allPapers))
 
-	// 4. Rerank papers
+	// 4. Rerank candidates using streaming weighted centroid
 	var rankedPapers []model.Paper
 	if len(allPapers) > 0 {
 		slog.Info("Reranking papers against Zotero library...")
@@ -210,48 +211,128 @@ func (e *Executor) Run(ctx context.Context) error {
 			return fmt.Errorf("reranking failed: %w", err)
 		}
 
-		// Truncate to maximum papers limit
 		maxNum := e.cfg.Executor.MaxPaperNum
 		if maxNum > 0 && len(rankedPapers) > maxNum {
 			rankedPapers = rankedPapers[:maxNum]
 		}
 
-		// 5. Generate TL;DRs and extract affiliations
-		slog.Info("Generating TL;DRs and affiliations...")
-		var llmDisabled bool
+		// 5a. Resolve web/OpenAlex affiliations concurrently in a bounded worker pool
+		//     while the main goroutine generates rate-limited LLM TL;DRs in rank order.
+		webAffs := make([][]string, len(rankedPapers))
+		affDone := make(chan struct{})
+		go func() {
+			defer close(affDone)
+			e.resolveWebAffiliations(ctx, rankedPapers, webAffs)
+		}()
+
+		// 5b. Generate TL;DRs in rank order so top papers consume LLM quota first.
+		slog.Info("Generating TL;DRs and resolving affiliations...", "paper_count", len(rankedPapers))
+		llmDisabled := false
 		for i := range rankedPapers {
 			if ctx.Err() != nil {
 				slog.Warn("Context canceled, skipping remaining LLM operations", "error", ctx.Err())
-				break
+				llmDisabled = true
+				rankedPapers[i].TLDR = rankedPapers[i].Abstract
+				continue
 			}
 
-			if !llmDisabled {
-				tldr, err := e.llmClient.GenerateTLDR(ctx, rankedPapers[i].Title, rankedPapers[i].Abstract, e.cfg.LLM.Language, e.cfg.LLM.GenerationKwargs.Model, e.cfg.LLM.GenerationKwargs.MaxTokens)
-				if err != nil {
-					slog.Warn("Failed to generate TL;DR, falling back to abstract", "paper", rankedPapers[i].Title, "error", err)
-					rankedPapers[i].TLDR = rankedPapers[i].Abstract
-					if strings.Contains(err.Error(), "daily request limit") || strings.Contains(err.Error(), "RPD") || ctx.Err() != nil {
-						slog.Warn("LLM rate limit or quota exhausted, disabling further LLM calls for this run")
-						llmDisabled = true
-					}
-				} else {
-					rankedPapers[i].TLDR = tldr
+			if llmDisabled {
+				rankedPapers[i].TLDR = rankedPapers[i].Abstract
+				continue
+			}
+
+			tldr, err := e.llmClient.GenerateTLDR(
+				ctx,
+				rankedPapers[i].Title,
+				rankedPapers[i].Abstract,
+				e.cfg.LLM.Language,
+				e.cfg.LLM.Model,
+				e.cfg.LLM.MaxTokens,
+			)
+			if err != nil {
+				slog.Warn("Failed to generate TL;DR, falling back to abstract", "paper", rankedPapers[i].Title, "error", err)
+				rankedPapers[i].TLDR = rankedPapers[i].Abstract
+				if isQuotaExhausted(err) || ctx.Err() != nil {
+					slog.Warn("LLM rate limit or quota exhausted, disabling further LLM calls for this run")
+					llmDisabled = true
 				}
 			} else {
-				rankedPapers[i].TLDR = rankedPapers[i].Abstract
+				rankedPapers[i].TLDR = tldr
 			}
+		}
 
-			currentLLM := e.llmClient
-			if llmDisabled {
-				currentLLM = nil
+		// Wait for web affiliation lookups, then run LLM affiliation fallback where still empty.
+		<-affDone
+		for i := range rankedPapers {
+			if len(webAffs[i]) > 0 {
+				rankedPapers[i].Affiliations = webAffs[i]
+				continue
 			}
-			affs := ExtractAffiliations(ctx, e.httpClient, currentLLM, &rankedPapers[i], e.cfg.LLM.GenerationKwargs.Model)
-			rankedPapers[i].Affiliations = affs
+			if llmDisabled || ctx.Err() != nil {
+				continue
+			}
+			affs, err := e.llmClient.ExtractAffiliations(
+				ctx,
+				rankedPapers[i].Title,
+				rankedPapers[i].Authors,
+				rankedPapers[i].Abstract,
+				e.cfg.LLM.Model,
+			)
+			if err != nil {
+				slog.Warn("Failed to extract affiliations with LLM", "paper", rankedPapers[i].Title, "error", err)
+				if isQuotaExhausted(err) || ctx.Err() != nil {
+					llmDisabled = true
+				}
+			} else if len(affs) > 0 {
+				rankedPapers[i].Affiliations = affs
+			}
 		}
 	}
 
-	// 6. Handle email generation & delivery
-	return e.handleEmailSending(ctx, rankedPapers)
+	// 6. Render and deliver email digest
+	return e.handleEmailSending(rankedPapers)
+}
+
+func (e *Executor) resolveWebAffiliations(ctx context.Context, papers []model.Paper, out [][]string) {
+	if len(papers) == 0 {
+		return
+	}
+	workers := affiliationWorkers
+	if len(papers) < workers {
+		workers = len(papers)
+	}
+
+	jobs := make(chan int, len(papers))
+	for i := range papers {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				// Read immutable URL/Title fields without racing with main goroutine's TLDR writes.
+				p := model.Paper{
+					Title:  papers[idx].Title,
+					URL:    papers[idx].URL,
+					PDFURL: papers[idx].PDFURL,
+				}
+				out[idx] = ExtractAffiliationsFromWeb(ctx, e.affHTTPClient, &p)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func isQuotaExhausted(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "daily request limit") || strings.Contains(msg, "RPD")
 }
 
 func (e *Executor) filterCorpus(corpus []model.CorpusPaper) []model.CorpusPaper {
@@ -298,34 +379,27 @@ func (e *Executor) filterCorpus(corpus []model.CorpusPaper) []model.CorpusPaper 
 	return filtered
 }
 
-func (e *Executor) handleEmailSending(ctx context.Context, papers []model.Paper) error {
-	emailHTML := email.RenderEmail(papers)
+func (e *Executor) handleEmailSending(papers []model.Paper) error {
+	endDate := time.Now().UTC()
+	startDate := endDate.AddDate(0, 0, -e.cfg.Executor.LookbackDays)
 
-	// Save to local file if SAVE_EMAIL_PATH is set (for debugging / testing)
-	if rawPath := os.Getenv("SAVE_EMAIL_PATH"); rawPath != "" {
-		savePath := filepath.Clean(rawPath)
-		if dir := filepath.Dir(savePath); dir != "." && dir != "" {
-			_ = os.MkdirAll(dir, 0755)
-		}
-		if err := os.WriteFile(savePath, []byte(emailHTML), 0600); err != nil {
-			slog.Error("Failed to save email output to file", "path", savePath, "error", err)
-		} else {
-			slog.Info("Saved email content to local file", "path", savePath)
-		}
-	}
+	emailHTML := email.RenderEmail(papers, startDate, endDate)
+
+	// No-op in production builds; writes HTML file when compiled with -tags debug.
+	debugtools.SaveEmail(emailHTML)
 
 	if len(papers) == 0 && !e.cfg.Executor.SendEmpty {
 		slog.Info("No new papers to send, skipping email dispatch.")
 		return nil
 	}
 
-	if config.GetEnvAsBool("NO_EMAIL", false) {
-		slog.Info("NO_EMAIL set. Skipping email dispatch.")
+	if debugtools.SuppressEmail() {
+		slog.Info("Email dispatch suppressed by debug configuration.")
 		return nil
 	}
 
-	slog.Info("Dispatching email digest...")
-	if err := email.SendEmail(e.cfg.Email, emailHTML); err != nil {
+	slog.Info("Dispatching weekly email digest...")
+	if err := email.SendEmail(e.cfg.Email, emailHTML, startDate, endDate); err != nil {
 		return fmt.Errorf("email delivery failed: %w", err)
 	}
 

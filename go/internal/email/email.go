@@ -43,10 +43,22 @@ func safeHref(rawURL string) string {
 	return "#"
 }
 
-// RenderEmail generates a beautiful modern material/minimalist HTML email from the list of papers.
-func RenderEmail(papers []model.Paper) string {
+func formatDisplayDateRange(startDate, endDate time.Time) string {
+	if startDate.Year() == endDate.Year() {
+		return fmt.Sprintf("%s – %s", startDate.Format("Jan 2"), endDate.Format("Jan 2, 2006"))
+	}
+	return fmt.Sprintf("%s – %s", startDate.Format("Jan 2, 2006"), endDate.Format("Jan 2, 2006"))
+}
+
+func formatSubjectDateRange(startDate, endDate time.Time) string {
+	return fmt.Sprintf("%s – %s", startDate.Format("2006/01/02"), endDate.Format("2006/01/02"))
+}
+
+// RenderEmail generates a responsive HTML weekly digest email from the list of papers.
+func RenderEmail(papers []model.Paper, startDate, endDate time.Time) string {
+	dateRange := formatDisplayDateRange(startDate, endDate)
 	if len(papers) == 0 {
-		return renderEmptyEmail()
+		return renderEmptyEmail(dateRange)
 	}
 
 	var cardBlocks []string
@@ -150,23 +162,22 @@ func RenderEmail(papers []model.Paper) string {
 	}
 
 	content := strings.Join(cardBlocks, "\n")
-	today := time.Now().Format("Monday, Jan 2, 2006")
-	return wrapEmailLayout(today, content)
+	return wrapEmailLayout(dateRange, content)
 }
 
-func wrapEmailLayout(today, bodyContent string) string {
+func wrapEmailLayout(dateRange, bodyContent string) string {
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>Daily arXiv Digest</title>
+	<title>Weekly Research Digest</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #f4f6f8; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
 	<div style="max-width: 680px; margin: 0 auto; padding: 20px;">
 		<!-- Header -->
 		<div style="background: linear-gradient(135deg, #1e293b, #0f172a); border-radius: 12px; padding: 32px 24px; margin-bottom: 24px; text-align: center; color: #ffffff; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);">
-			<h1 style="font-size: 28px; font-weight: 800; margin: 0 0 8px 0; letter-spacing: -0.5px;">Daily arXiv Digest</h1>
+			<h1 style="font-size: 28px; font-weight: 800; margin: 0 0 8px 0; letter-spacing: -0.5px;">Weekly Research Digest</h1>
 			<p style="font-size: 16px; color: #94a3b8; margin: 0; font-weight: 500;">%s</p>
 		</div>
 
@@ -177,22 +188,20 @@ func wrapEmailLayout(today, bodyContent string) string {
 
 		<!-- Footer -->
 		<div style="text-align: center; padding: 32px 0 16px 0; font-size: 12px; color: #94a3b8; line-height: 1.5; border-top: 1px solid #e2e8f0; margin-top: 32px;">
-			<p style="margin: 0 0 8px 0;">This email was automatically generated and sent to you.</p>
-			<p style="margin: 0;">To unsubscribe, remove your email from your GitHub repository config settings.</p>
+			<p style="margin: 0;">This weekly research digest was automatically generated from your Zotero library.</p>
 		</div>
 	</div>
 </body>
-</html>`, today, bodyContent)
+</html>`, dateRange, bodyContent)
 }
 
-func renderEmptyEmail() string {
-	today := time.Now().Format("Monday, Jan 2, 2006")
+func renderEmptyEmail(dateRange string) string {
 	emptyBody := `<div style="background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.05); padding: 40px 24px; border: 1px solid #eaeaea; text-align: center;">
 			<div style="font-size: 48px; margin-bottom: 16px;">☕</div>
-			<h2 style="font-size: 22px; font-weight: 700; color: #1a1a1a; margin: 0 0 12px 0;">No Papers Found Today</h2>
-			<p style="font-size: 15px; color: #666666; margin: 0; line-height: 1.6;">Take a break! There are no matching papers matching your interests in today's updates.</p>
+			<h2 style="font-size: 22px; font-weight: 700; color: #1a1a1a; margin: 0 0 12px 0;">No Papers Found This Week</h2>
+			<p style="font-size: 15px; color: #666666; margin: 0; line-height: 1.6;">Take a break! No papers matched your research interests this week.</p>
 		</div>`
-	return wrapEmailLayout(today, emptyBody)
+	return wrapEmailLayout(dateRange, emptyBody)
 }
 
 func getStarsHTML(score float64) string {
@@ -306,7 +315,7 @@ func extractEmailAddresses(raw string) []string {
 // buildMIMEMessage formats headers and encodes the HTML body with quoted-printable
 // to enforce RFC 5321/5322 line length limits (<= 76 characters) and canonical CRLF endings.
 func buildMIMEMessage(sender, receiver, subject, htmlBody string) ([]byte, error) {
-	fromHeader := formatAddressHeader("GitHub Action", sender)
+	fromHeader := formatAddressHeader("Zotero Digest", sender)
 	toHeader := formatAddressListHeader("You", receiver)
 	cleanSubject := mime.QEncoding.Encode("utf-8", sanitizeHeaderValue(subject))
 
@@ -330,11 +339,10 @@ func buildMIMEMessage(sender, receiver, subject, htmlBody string) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-// SendEmail sends the HTML email using SMTP with TLS -> SSL -> STARTTLS -> plain text fallbacks.
-// It wraps long lines with quoted-printable encoding to avoid SMTP 501 line length errors.
-func SendEmail(cfg config.EmailConfig, htmlBody string) error {
-	today := time.Now().Format("2006/01/02")
-	subject := fmt.Sprintf("Daily arXiv %s", today)
+// SendEmail sends the HTML weekly digest via SMTP using implicit TLS (465), STARTTLS (587), or plain (25).
+// It encodes the body with quoted-printable to stay within RFC 5321/5322 line length limits.
+func SendEmail(cfg config.EmailConfig, htmlBody string, startDate, endDate time.Time) error {
+	subject := fmt.Sprintf("Weekly Research Digest (%s)", formatSubjectDateRange(startDate, endDate))
 
 	msg, err := buildMIMEMessage(cfg.Sender, cfg.Receiver, subject, htmlBody)
 	if err != nil {

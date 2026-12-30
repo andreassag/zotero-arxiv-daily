@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/ratelimit"
@@ -27,9 +28,11 @@ import (
 	"github.com/openai/openai-go/v3/option"
 )
 
+// Client wraps the OpenAI-compatible SDK client with optional sliding-window rate limiting.
 type Client struct {
-	client  *openai.Client
-	limiter *ratelimit.Limiter
+	client     *openai.Client
+	limiter    *ratelimit.Limiter
+	httpClient *http.Client
 }
 
 // Option configures an LLM Client.
@@ -42,8 +45,22 @@ func WithRateLimiter(limiter *ratelimit.Limiter) Option {
 	}
 }
 
-// NewClient creates a new OpenAI Go SDK wrapper.
+// WithHTTPClient attaches a custom HTTP client for connection pooling or testing.
+func WithHTTPClient(httpClient *http.Client) Option {
+	return func(c *Client) {
+		if httpClient != nil {
+			c.httpClient = httpClient
+		}
+	}
+}
+
+// NewClient creates a new OpenAI-compatible Go SDK client.
 func NewClient(apiKey, baseURL string, opts ...Option) *Client {
+	c := &Client{}
+	for _, opt := range opts {
+		opt(c)
+	}
+
 	var reqOpts []option.RequestOption
 	if apiKey != "" {
 		reqOpts = append(reqOpts, option.WithAPIKey(apiKey))
@@ -51,17 +68,14 @@ func NewClient(apiKey, baseURL string, opts ...Option) *Client {
 	if baseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(baseURL))
 	}
+	if c.httpClient != nil {
+		reqOpts = append(reqOpts, option.WithHTTPClient(c.httpClient))
+	}
 	client := openai.NewClient(reqOpts...)
-	c := &Client{
-		client: &client,
-	}
-	for _, opt := range opts {
-		opt(c)
-	}
+	c.client = &client
 	return c
 }
 
-// truncateUTF8 safely truncates a string to maxRunes without splitting multi-byte UTF-8 runes.
 func truncateUTF8(s string, maxRunes int) string {
 	runes := []rune(s)
 	if len(runes) > maxRunes {
@@ -70,7 +84,6 @@ func truncateUTF8(s string, maxRunes int) string {
 	return s
 }
 
-// extractJSONArray locates the outer bracket-delimited JSON array in content.
 func extractJSONArray(content string) (string, error) {
 	start := strings.IndexByte(content, '[')
 	end := strings.LastIndexByte(content, ']')
@@ -80,7 +93,7 @@ func extractJSONArray(content string) (string, error) {
 	return content[start : end+1], nil
 }
 
-// GenerateTLDR uses ChatCompletions to generate a 2-3 sentence summary.
+// GenerateTLDR uses ChatCompletions to generate a concise 2-3 sentence summary.
 func (c *Client) GenerateTLDR(ctx context.Context, title, abstract, language, model string, maxTokens int) (string, error) {
 	prompt := fmt.Sprintf("Summarize the paper in 2-3 concise sentences in %s, focusing on what it does and its main results or conclusion.\n\n", language)
 	if title != "" {
@@ -89,8 +102,7 @@ func (c *Client) GenerateTLDR(ctx context.Context, title, abstract, language, mo
 	if abstract != "" {
 		prompt += fmt.Sprintf("Abstract: %s\n\n", abstract)
 	}
-	prompt = strings.TrimSpace(prompt)
-	prompt = truncateUTF8(prompt, 8000)
+	prompt = truncateUTF8(strings.TrimSpace(prompt), 8000)
 
 	systemContent := fmt.Sprintf("You are an assistant that summarizes scientific papers clearly and concisely. Write 2-3 sentences describing the paper's purpose and main result or conclusion in %s.", language)
 
@@ -116,7 +128,6 @@ func (c *Client) GenerateTLDR(ctx context.Context, title, abstract, language, mo
 	if err != nil {
 		return "", err
 	}
-
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("no response choices returned from LLM")
 	}
@@ -124,22 +135,19 @@ func (c *Client) GenerateTLDR(ctx context.Context, title, abstract, language, mo
 	return resp.Choices[0].Message.Content, nil
 }
 
-// ExtractAffiliations extracts the affiliations of authors from fullText or title/authors/abstract.
-func (c *Client) ExtractAffiliations(ctx context.Context, title string, authors []string, abstract, fullText, model string) ([]string, error) {
-	content := fullText
-	if strings.TrimSpace(content) == "" {
-		var parts []string
-		if title != "" {
-			parts = append(parts, "Title: "+title)
-		}
-		if len(authors) > 0 {
-			parts = append(parts, "Authors: "+strings.Join(authors, ", "))
-		}
-		if abstract != "" {
-			parts = append(parts, "Abstract: "+abstract)
-		}
-		content = strings.Join(parts, "\n\n")
+// ExtractAffiliations extracts author institutions from title, authors, and abstract.
+func (c *Client) ExtractAffiliations(ctx context.Context, title string, authors []string, abstract, model string) ([]string, error) {
+	var parts []string
+	if title != "" {
+		parts = append(parts, "Title: "+title)
 	}
+	if len(authors) > 0 {
+		parts = append(parts, "Authors: "+strings.Join(authors, ", "))
+	}
+	if abstract != "" {
+		parts = append(parts, "Abstract: "+abstract)
+	}
+	content := strings.Join(parts, "\n\n")
 	if strings.TrimSpace(content) == "" {
 		return nil, nil
 	}
@@ -168,13 +176,11 @@ func (c *Client) ExtractAffiliations(ctx context.Context, title string, authors 
 	if err != nil {
 		return nil, err
 	}
-
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("no response choices returned from LLM")
 	}
 
-	rawContent := resp.Choices[0].Message.Content
-	match, err := extractJSONArray(rawContent)
+	match, err := extractJSONArray(resp.Choices[0].Message.Content)
 	if err != nil {
 		return nil, err
 	}
@@ -184,20 +190,10 @@ func (c *Client) ExtractAffiliations(ctx context.Context, title string, authors 
 		return nil, fmt.Errorf("failed to parse JSON list from LLM response: %w", err)
 	}
 
-	seen := make(map[string]bool)
-	var deduped []string
-	for _, aff := range affiliations {
-		cleaned := strings.TrimSpace(aff)
-		if cleaned != "" && !seen[cleaned] {
-			seen[cleaned] = true
-			deduped = append(deduped, cleaned)
-		}
-	}
-
-	return deduped, nil
+	return deduplicateTrimmed(affiliations), nil
 }
 
-// GetEmbeddings retrieves vector embeddings for a list of texts in batches.
+// GetEmbeddings retrieves vector embeddings for texts in batches of batchSize.
 func (c *Client) GetEmbeddings(ctx context.Context, texts []string, model string, batchSize int) ([][]float64, error) {
 	if len(texts) == 0 {
 		return nil, nil
@@ -206,7 +202,7 @@ func (c *Client) GetEmbeddings(ctx context.Context, texts []string, model string
 		batchSize = 64
 	}
 
-	var allEmbeddings [][]float64
+	allEmbeddings := make([][]float64, 0, len(texts))
 	for i := 0; i < len(texts); i += batchSize {
 		end := i + batchSize
 		if end > len(texts) {
@@ -243,4 +239,17 @@ func (c *Client) GetEmbeddings(ctx context.Context, texts []string, model string
 	}
 
 	return allEmbeddings, nil
+}
+
+func deduplicateTrimmed(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	var out []string
+	for _, item := range items {
+		cleaned := strings.TrimSpace(item)
+		if cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+		}
+	}
+	return out
 }

@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -29,21 +29,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/config"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/llm"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
 )
 
 var (
-	// HighWire Press meta tags (used by bioRxiv, medRxiv, and many academic journals)
 	metaTagRegex     = regexp.MustCompile(`(?i)<meta\s+([^>]+)>`)
 	metaNameRegex    = regexp.MustCompile(`(?i)\bname\s*=\s*["'](?:citation_author_institution|institution|dc\.publisher)["']`)
 	metaContentRegex = regexp.MustCompile(`(?i)\bcontent\s*=\s*["']([^"']*)["']`)
 
-	// arXiv HTML affiliations (<span class="ltx_contact ltx_role_affiliation">)
 	arxivAffiliationRegex = regexp.MustCompile(`(?i)class=["'][^"']*ltx_role_affiliation[^"']*["'][^>]*>(?:<span[^>]*>[^<]*</span>)?([^<]+)`)
-
-	arxivPathRegex = regexp.MustCompile(`^/(?:abs|pdf|html)/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?$`)
-	doiRegex       = regexp.MustCompile(`\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)`)
+	arxivPathRegex        = regexp.MustCompile(`^/(?:abs|pdf|html)/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?$`)
+	doiRegex              = regexp.MustCompile(`\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)`)
 )
 
 type openAlexInstitution struct {
@@ -63,12 +61,10 @@ type openAlexResponse struct {
 	Results []openAlexWork `json:"results"`
 }
 
-// ExtractAffiliations determines author affiliations for a paper.
-// 1. Attempts direct extraction from the paper's web page metadata (fast, authoritative, 0 LLM tokens).
-// 2. Attempts resolution via the OpenAlex scholarly database API.
-// 3. Falls back to LLM extraction if previous attempts yield no affiliations.
-func ExtractAffiliations(ctx context.Context, httpClient *http.Client, llmClient *llm.Client, p *model.Paper, modelName string) []string {
-	// 1. Try web page extraction
+// ExtractAffiliationsFromWeb resolves author affiliations without consuming LLM tokens:
+// 1. Paper web page metadata (HighWire Press meta tags or arXiv HTML).
+// 2. OpenAlex works API lookup.
+func ExtractAffiliationsFromWeb(ctx context.Context, httpClient *http.Client, p *model.Paper) []string {
 	if p.URL != "" || p.PDFURL != "" {
 		affs, err := extractFromURL(ctx, httpClient, p.URL, p.PDFURL)
 		if err == nil && len(affs) > 0 {
@@ -77,18 +73,25 @@ func ExtractAffiliations(ctx context.Context, httpClient *http.Client, llmClient
 		}
 	}
 
-	// 2. Try OpenAlex lookup
 	if p.Title != "" || p.URL != "" {
-		affs, err := extractFromOpenAlex(ctx, httpClient, p.Title, p.URL, "")
+		affs, err := extractFromOpenAlex(ctx, httpClient, p.Title, p.URL, config.OpenAlexWorksURL())
 		if err == nil && len(affs) > 0 {
 			slog.Debug("Extracted affiliations from OpenAlex", "paper", p.Title, "count", len(affs))
 			return affs
 		}
 	}
 
-	// 3. Fall back to LLM extraction if LLM client is available
+	return nil
+}
+
+// ExtractAffiliations resolves affiliations via web metadata / OpenAlex, falling back to an LLM if provided.
+func ExtractAffiliations(ctx context.Context, httpClient *http.Client, llmClient *llm.Client, p *model.Paper, modelName string) []string {
+	if affs := ExtractAffiliationsFromWeb(ctx, httpClient, p); len(affs) > 0 {
+		return affs
+	}
+
 	if llmClient != nil {
-		affs, err := llmClient.ExtractAffiliations(ctx, p.Title, p.Authors, p.Abstract, p.FullText, modelName)
+		affs, err := llmClient.ExtractAffiliations(ctx, p.Title, p.Authors, p.Abstract, modelName)
 		if err != nil {
 			slog.Warn("Failed to extract affiliations with LLM", "paper", p.Title, "error", err)
 		} else if len(affs) > 0 {
@@ -109,17 +112,15 @@ func extractFromURL(ctx context.Context, httpClient *http.Client, pageURL, pdfUR
 		return nil, fmt.Errorf("empty URL")
 	}
 
-	// Normalize URL: if it's a PDF link, transform to webpage URL
 	targetURL = strings.TrimSuffix(targetURL, ".full.pdf")
 	targetURL = strings.TrimSuffix(targetURL, ".pdf")
 
-	// If arXiv URL, check if HTML version is available
 	if u, err := url.Parse(targetURL); err == nil {
 		host := strings.ToLower(u.Hostname())
 		if host == "arxiv.org" || host == "export.arxiv.org" {
 			cleanPath := strings.TrimSuffix(u.Path, ".pdf")
 			if m := arxivPathRegex.FindStringSubmatch(cleanPath); len(m) > 1 {
-				arxivHTMLURL := fmt.Sprintf("https://arxiv.org/html/%s", m[1])
+				arxivHTMLURL := fmt.Sprintf("%s/%s", strings.TrimRight(config.ArxivHTMLBaseURL(), "/"), m[1])
 				affs, err := fetchAndParse(ctx, httpClient, arxivHTMLURL, parseArxivHTML)
 				if err == nil && len(affs) > 0 {
 					return affs, nil
@@ -128,7 +129,6 @@ func extractFromURL(ctx context.Context, httpClient *http.Client, pageURL, pdfUR
 		}
 	}
 
-	// For bioRxiv, medRxiv, and general publishers
 	return fetchAndParse(ctx, httpClient, targetURL, parseMetaInstitutions)
 }
 
@@ -137,9 +137,9 @@ func extractFromOpenAlex(ctx context.Context, httpClient *http.Client, title, pa
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
 
-	endpoint := "https://api.openalex.org/works"
-	if baseEndpoint != "" {
-		endpoint = baseEndpoint
+	endpoint := baseEndpoint
+	if endpoint == "" {
+		endpoint = config.OpenAlexWorksURL()
 	}
 
 	var reqURL string
@@ -151,11 +151,11 @@ func extractFromOpenAlex(ctx context.Context, httpClient *http.Client, title, pa
 		return nil, fmt.Errorf("no title or DOI available for OpenAlex lookup")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Zotero-arXiv-Daily/1.0 (mailto:digest@zotero-arxiv-daily.local)")
+	req.Header.Set("User-Agent", "Zotero-Weekly-Digest/1.0 (mailto:digest@zotero-weekly.local)")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -176,7 +176,6 @@ func extractFromOpenAlex(ctx context.Context, httpClient *http.Client, title, pa
 	if err := json.Unmarshal(bodyBytes, &oaResp); err != nil {
 		return nil, err
 	}
-
 	if len(oaResp.Results) == 0 {
 		return nil, nil
 	}
@@ -210,7 +209,7 @@ func fetchAndParse(ctx context.Context, httpClient *http.Client, targetURL strin
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -226,22 +225,18 @@ func fetchAndParse(ctx context.Context, httpClient *http.Client, targetURL strin
 		return nil, fmt.Errorf("status code %d", resp.StatusCode)
 	}
 
-	// Read only the first 128KB, which encompasses the <head> section containing all meta tags
-	headReader := io.LimitReader(resp.Body, 131072)
-	bodyBytes, err := io.ReadAll(headReader)
+	// Read only the first 128 KB, covering the HTML <head> meta tags.
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 131072))
 	if err != nil {
 		return nil, err
 	}
 
-	htmlContent := string(bodyBytes)
-	affs := parser(htmlContent)
-	return affs, nil
+	return parser(string(bodyBytes)), nil
 }
 
 func parseMetaInstitutions(htmlContent string) []string {
 	var raw []string
-	tags := metaTagRegex.FindAllStringSubmatch(htmlContent, -1)
-	for _, tag := range tags {
+	for _, tag := range metaTagRegex.FindAllStringSubmatch(htmlContent, -1) {
 		attrs := tag[1]
 		if metaNameRegex.MatchString(attrs) {
 			if m := metaContentRegex.FindStringSubmatch(attrs); len(m) > 1 && strings.TrimSpace(m[1]) != "" {
@@ -254,8 +249,7 @@ func parseMetaInstitutions(htmlContent string) []string {
 
 func parseArxivHTML(htmlContent string) []string {
 	var raw []string
-	matches := arxivAffiliationRegex.FindAllStringSubmatch(htmlContent, -1)
-	for _, m := range matches {
+	for _, m := range arxivAffiliationRegex.FindAllStringSubmatch(htmlContent, -1) {
 		if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
 			raw = append(raw, m[1])
 		}
@@ -268,19 +262,12 @@ func cleanAndDeduplicate(raw []string) []string {
 	var result []string
 
 	for _, item := range raw {
-		// Unescape HTML entities
 		unescaped := html.UnescapeString(item)
-
-		// Split on semicolons if an author has multiple institutions in one string
-		parts := strings.Split(unescaped, ";")
-		for _, part := range parts {
-			cleaned := strings.TrimSpace(part)
-			// Strip leading/trailing punctuation (e.g. trailing periods or commas)
-			cleaned = strings.Trim(cleaned, " \t\r\n;,.")
+		for _, part := range strings.Split(unescaped, ";") {
+			cleaned := strings.Trim(strings.TrimSpace(part), " \t\r\n;,.")
 			if cleaned == "" {
 				continue
 			}
-
 			key := strings.ToLower(cleaned)
 			if !seen[key] {
 				seen[key] = true

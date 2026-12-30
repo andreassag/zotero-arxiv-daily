@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -64,12 +64,10 @@ const mockItemsJSON = `[
 func TestZoteroFetchCorpus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-
 		switch r.URL.Path {
-		case "/users/12345/collections", "/users/12345/collections/":
+		case "/zotero/users/12345/collections":
 			_, _ = w.Write([]byte(mockCollectionsJSON))
-		case "/users/12345/items":
+		case "/zotero/users/12345/items":
 			_, _ = w.Write([]byte(mockItemsJSON))
 		default:
 			http.NotFound(w, r)
@@ -77,14 +75,12 @@ func TestZoteroFetchCorpus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient("12345", "fake-key", WithBaseURL(server.URL))
+	client := NewClient("12345", "fake-key", WithBaseURL(server.URL+"/zotero"))
 
 	corpus, err := client.FetchCorpus(context.Background())
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
-
-	// ITEM2 has an empty abstract and should be filtered out
 	if len(corpus) != 1 {
 		t.Fatalf("expected 1 paper in corpus, got %d", len(corpus))
 	}
@@ -102,7 +98,6 @@ func TestZoteroFetchCorpus(t *testing.T) {
 }
 
 func TestZoteroCyclicCollections(t *testing.T) {
-	// Cyclic collections: COL_A -> COL_B -> COL_A
 	cyclicCollections := `[
 	  {"key": "COL_A", "data": {"name": "A", "parentCollection": "COL_B"}},
 	  {"key": "COL_B", "data": {"name": "B", "parentCollection": "COL_A"}}
@@ -113,9 +108,8 @@ func TestZoteroCyclicCollections(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
 		switch r.URL.Path {
-		case "/users/12345/collections", "/users/12345/collections/":
+		case "/users/12345/collections":
 			_, _ = w.Write([]byte(cyclicCollections))
 		case "/users/12345/items":
 			_, _ = w.Write([]byte(items))

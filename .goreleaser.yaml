@@ -38,7 +38,7 @@ archives:
     files:
       - README.md
       - LICENSE
-      - config/**
+      - docs/**
       - .env.example
 
 checksum:

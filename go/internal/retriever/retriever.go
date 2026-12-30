@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -19,40 +19,42 @@ package retriever
 import (
 	"context"
 	"fmt"
-	"sync"
+	"net/http"
 
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/config"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
 )
 
-// Retriever defines the interface for fetching papers from any repository.
+// Retriever defines the interface for fetching candidate papers from a preprint server.
 type Retriever interface {
 	RetrievePapers(ctx context.Context) ([]model.Paper, error)
 }
 
-type Factory func(cfg *config.Config) (Retriever, error)
-
-var (
-	registryMu sync.RWMutex
-	registry   = make(map[string]Factory)
-)
-
-// Register registers a new retriever factory.
-func Register(name string, factory Factory) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	registry[name] = factory
-}
-
-// Get retrieves a retriever by name.
-func Get(name string, cfg *config.Config) (Retriever, error) {
-	registryMu.RLock()
-	factory, exists := registry[name]
-	registryMu.RUnlock()
-
-	if !exists {
-		return nil, fmt.Errorf("retriever %s not registered", name)
+// New constructs a Retriever for the named source ("arxiv", "biorxiv", or "medrxiv").
+func New(source string, cfg *config.Config, httpClient *http.Client) (Retriever, error) {
+	switch source {
+	case "arxiv":
+		return NewArxiv(
+			cfg.Source.Arxiv.Categories,
+			cfg.Source.Arxiv.IncludeCrossList,
+			cfg.Executor.LookbackDays,
+			WithArxivHTTPClient(httpClient),
+		), nil
+	case "biorxiv":
+		return NewRxiv(
+			"biorxiv",
+			cfg.Source.Biorxiv.Categories,
+			cfg.Executor.LookbackDays,
+			WithRxivHTTPClient(httpClient),
+		), nil
+	case "medrxiv":
+		return NewRxiv(
+			"medrxiv",
+			cfg.Source.Medrxiv.Categories,
+			cfg.Executor.LookbackDays,
+			WithRxivHTTPClient(httpClient),
+		), nil
+	default:
+		return nil, fmt.Errorf("unsupported retriever source %q", source)
 	}
-
-	return factory(cfg)
 }

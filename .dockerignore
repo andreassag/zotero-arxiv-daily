@@ -1,0 +1,16 @@
+.git
+.github
+.githooks
+.env
+.env.*
+bin/
+coverage/
+outputs/
+artifacts/
+dist/
+scripts/
+docs/
+README.md
+Makefile
+*.html
+*.out

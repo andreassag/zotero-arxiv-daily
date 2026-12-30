@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -18,388 +18,389 @@ package config
 
 import (
 	"fmt"
-	"io"
+	"log/slog"
 	"os"
-	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
-	"gopkg.in/yaml.v3"
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/debugtools"
 )
 
+var defaultBiorxivCategories = []string{
+	"bioengineering",
+	"bioinformatics",
+	"genomics",
+	"microbiology",
+	"molecular biology",
+	"synthetic biology",
+}
+
+// ZoteroConfig configures Zotero Web API access and collection filtering.
 type ZoteroConfig struct {
-	UserID      string   `yaml:"user_id"`
-	APIKey      string   `yaml:"api_key"`
-	IncludePath []string `yaml:"include_path"`
-	IgnorePath  []string `yaml:"ignore_path"`
+	UserID      string
+	APIKey      string
+	IncludePath []string
+	IgnorePath  []string
 }
 
+// ArxivConfig configures arXiv retrieval.
 type ArxivConfig struct {
-	Category         []string `yaml:"category"`
-	IncludeCrossList bool     `yaml:"include_cross_list"`
+	Categories       []string
+	IncludeCrossList bool
 }
 
-type BiorxivConfig struct {
-	Category []string `yaml:"category"`
+// RxivCategoryConfig configures bioRxiv or medRxiv category filters.
+type RxivCategoryConfig struct {
+	Categories []string
 }
 
-type MedrxivConfig struct {
-	Category []string `yaml:"category"`
-}
-
+// SourceConfig configures all supported preprint sources.
 type SourceConfig struct {
-	Arxiv   ArxivConfig   `yaml:"arxiv"`
-	Biorxiv BiorxivConfig `yaml:"biorxiv"`
-	Medrxiv MedrxivConfig `yaml:"medrxiv"`
+	Arxiv   ArxivConfig
+	Biorxiv RxivCategoryConfig
+	Medrxiv RxivCategoryConfig
 }
 
+// EmailConfig configures SMTP delivery.
 type EmailConfig struct {
-	Sender         string `yaml:"sender"`
-	Receiver       string `yaml:"receiver"`
-	SMTPServer     string `yaml:"smtp_server"`
-	SMTPPort       int    `yaml:"smtp_port"`
-	SenderPassword string `yaml:"sender_password"`
-	SMTPUser       string `yaml:"smtp_user"`
-	SMTPUsername   string `yaml:"smtp_username"`
+	Sender         string
+	Receiver       string
+	SMTPServer     string
+	SMTPPort       int
+	SMTPUser       string
+	SenderPassword string
 }
 
-type APIConfig struct {
-	Key     string `yaml:"key"`
-	BaseURL string `yaml:"base_url"`
-}
-
-type LLMGenerationKwargs struct {
-	Model     string `yaml:"model"`
-	MaxTokens int    `yaml:"max_tokens"`
-}
-
+// RateLimitConfig configures sliding-window API rate limits (0 disables a limit).
 type RateLimitConfig struct {
-	RPM int `yaml:"rpm"`
-	TPM int `yaml:"tpm"`
-	RPD int `yaml:"rpd"`
+	RPM int
+	TPM int
+	RPD int
 }
 
+// LLMConfig configures TL;DR and fallback affiliation LLM calls.
 type LLMConfig struct {
-	API              APIConfig           `yaml:"api"`
-	GenerationKwargs LLMGenerationKwargs `yaml:"generation_kwargs"`
-	Language         string              `yaml:"language"`
-	RateLimit        RateLimitConfig     `yaml:"rate_limit"`
+	APIKey    string
+	Model     string
+	Language  string
+	MaxTokens int
+	RateLimit RateLimitConfig
 }
 
-type RerankerAPIConfig struct {
-	Key       string `yaml:"key"`
-	BaseURL   string `yaml:"base_url"`
-	Model     string `yaml:"model"`
-	BatchSize int    `yaml:"batch_size"`
-}
-
+// RerankerConfig configures embedding-based similarity scoring.
 type RerankerConfig struct {
-	API       RerankerAPIConfig `yaml:"api"`
-	RateLimit RateLimitConfig   `yaml:"rate_limit"`
+	APIKey    string
+	Model     string
+	BatchSize int
+	RateLimit RateLimitConfig
 }
 
+// ExecutorConfig configures workflow execution behavior.
 type ExecutorConfig struct {
-	Debug       bool     `yaml:"debug"`
-	SendEmpty   bool     `yaml:"send_empty"`
-	MaxPaperNum int      `yaml:"max_paper_num"`
-	Sources     []string `yaml:"source"`
+	SendEmpty    bool
+	MaxPaperNum  int
+	LookbackDays int
+	Sources      []string
 }
 
+// RuntimeConfig configures the HTTP container server and logging.
+type RuntimeConfig struct {
+	Port       int
+	LogLevel   slog.Level
+	RunTimeout time.Duration
+}
+
+// Config aggregates all application configuration loaded from environment variables.
 type Config struct {
-	Zotero   ZoteroConfig   `yaml:"zotero"`
-	Source   SourceConfig   `yaml:"source"`
-	Email    EmailConfig    `yaml:"email"`
-	LLM      LLMConfig      `yaml:"llm"`
-	Reranker RerankerConfig `yaml:"reranker"`
-	Executor ExecutorConfig `yaml:"executor"`
+	Zotero   ZoteroConfig
+	Source   SourceConfig
+	Email    EmailConfig
+	LLM      LLMConfig
+	Reranker RerankerConfig
+	Executor ExecutorConfig
+	Runtime  RuntimeConfig
 }
 
-// innermostEnvRegex matches innermost ${...} without nested braces
-var innermostEnvRegex = regexp.MustCompile(`\$\{([^{}]+)\}`)
-
-func isDigits(s string) bool {
-	if s == "" {
-		return false
+// LoadFromEnv reads and validates application configuration exclusively from environment variables.
+func LoadFromEnv() (*Config, error) {
+	cfg := &Config{
+		Zotero: ZoteroConfig{
+			UserID:      envString("ZOTERO_ID"),
+			APIKey:      envString("ZOTERO_KEY"),
+			IncludePath: envCSV("ZOTERO_INCLUDE_PATH", nil),
+			IgnorePath:  envCSV("ZOTERO_IGNORE_PATH", nil),
+		},
+		Source: SourceConfig{
+			Arxiv: ArxivConfig{
+				Categories: envCSV("ARXIV_CATEGORIES", nil),
+			},
+			Biorxiv: RxivCategoryConfig{
+				Categories: envCSV("BIORXIV_CATEGORIES", defaultBiorxivCategories),
+			},
+			Medrxiv: RxivCategoryConfig{
+				Categories: envCSV("MEDRXIV_CATEGORIES", nil),
+			},
+		},
+		Email: EmailConfig{
+			Sender:         envString("SMTP_SENDER"),
+			Receiver:       envString("SMTP_RECEIVER"),
+			SMTPServer:     envString("SMTP_SERVER"),
+			SMTPUser:       envString("SMTP_USERNAME"),
+			SenderPassword: envString("SMTP_PASSWORD"),
+		},
+		LLM: LLMConfig{
+			APIKey:    envString("LLM_API_KEY"),
+			Model:     envStringDefault("LLM_MODEL", "gemini-3.8-flash"),
+			Language:  envStringDefault("LLM_LANGUAGE", "English"),
+			MaxTokens: LLMMaxTokens,
+		},
+		Reranker: RerankerConfig{
+			APIKey:    envString("EMBEDDING_API_KEY"),
+			Model:     envStringDefault("EMBEDDING_MODEL", "gemini-embedding-2"),
+			BatchSize: EmbeddingBatchSize,
+		},
+		Executor: ExecutorConfig{
+			Sources: envCSVLower("SOURCES", []string{"biorxiv"}),
+		},
 	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
+
+	var err error
+
+	// Fallbacks
+	if cfg.Email.SMTPUser == "" && cfg.Email.SenderPassword != "" {
+		cfg.Email.SMTPUser = cfg.Email.Sender
+	}
+	if cfg.Reranker.APIKey == "" {
+		cfg.Reranker.APIKey = cfg.LLM.APIKey
+	}
+
+	// Integers
+	if cfg.Email.SMTPPort, err = envInt("SMTP_PORT", 587); err != nil {
+		return nil, err
+	}
+	if cfg.Executor.LookbackDays, err = envInt("LOOKBACK_DAYS", 7); err != nil {
+		return nil, err
+	}
+	if cfg.Executor.MaxPaperNum, err = envInt("MAX_PAPER_NUM", 100); err != nil {
+		return nil, err
+	}
+	if cfg.Runtime.Port, err = envInt("PORT", 8080); err != nil {
+		return nil, err
+	}
+
+	// Rate limits (explicit "0" disables a limit; unset uses embedded default)
+	if cfg.LLM.RateLimit.RPM, err = envInt("LLM_RPM", 5); err != nil {
+		return nil, err
+	}
+	if cfg.LLM.RateLimit.TPM, err = envInt("LLM_TPM", 250000); err != nil {
+		return nil, err
+	}
+	if cfg.LLM.RateLimit.RPD, err = envInt("LLM_RPD", 20); err != nil {
+		return nil, err
+	}
+	if cfg.Reranker.RateLimit.RPM, err = envInt("EMBEDDING_RPM", 100); err != nil {
+		return nil, err
+	}
+	if cfg.Reranker.RateLimit.TPM, err = envInt("EMBEDDING_TPM", 30000); err != nil {
+		return nil, err
+	}
+	if cfg.Reranker.RateLimit.RPD, err = envInt("EMBEDDING_RPD", 1000); err != nil {
+		return nil, err
+	}
+
+	// Booleans
+	if cfg.Source.Arxiv.IncludeCrossList, err = envBool("ARXIV_INCLUDE_CROSS_LIST", false); err != nil {
+		return nil, err
+	}
+	if cfg.Executor.SendEmpty, err = envBool("SEND_EMPTY", false); err != nil {
+		return nil, err
+	}
+
+	// Log level & timeout
+	if cfg.Runtime.LogLevel, err = envLogLevel("LOG_LEVEL", slog.LevelInfo); err != nil {
+		return nil, err
+	}
+	if cfg.Runtime.RunTimeout, err = envDuration("RUN_TIMEOUT", 55*time.Minute); err != nil {
+		return nil, err
+	}
+
+	if err := validate(cfg); err != nil {
+		return nil, err
+	}
+
+	return cfg, nil
+}
+
+func validate(cfg *Config) error {
+	if cfg.Zotero.UserID == "" {
+		return fmt.Errorf("ZOTERO_ID is required")
+	}
+	if cfg.Zotero.APIKey == "" {
+		return fmt.Errorf("ZOTERO_KEY is required")
+	}
+	if cfg.LLM.APIKey == "" {
+		return fmt.Errorf("LLM_API_KEY is required")
+	}
+
+	if !debugtools.SuppressEmail() {
+		if cfg.Email.SMTPServer == "" {
+			return fmt.Errorf("SMTP_SERVER is required")
+		}
+		if cfg.Email.Sender == "" {
+			return fmt.Errorf("SMTP_SENDER is required")
+		}
+		if cfg.Email.Receiver == "" {
+			return fmt.Errorf("SMTP_RECEIVER is required")
 		}
 	}
-	return true
-}
 
-// ExpandEnv replaces env placeholders in YAML content, resolving nested and default expressions.
-// Resolved environment variable values containing "${" are protected to prevent recursive re-expansion.
-func ExpandEnv(content string) string {
-	placeholders := make(map[string]string)
-	placeholderCounter := 0
+	if cfg.Email.SMTPPort < 1 || cfg.Email.SMTPPort > 65535 {
+		return fmt.Errorf("SMTP_PORT must be between 1 and 65535, got %d", cfg.Email.SMTPPort)
+	}
+	if cfg.Runtime.Port < 1 || cfg.Runtime.Port > 65535 {
+		return fmt.Errorf("PORT must be between 1 and 65535, got %d", cfg.Runtime.Port)
+	}
+	if cfg.Executor.LookbackDays < 1 {
+		return fmt.Errorf("LOOKBACK_DAYS must be >= 1, got %d", cfg.Executor.LookbackDays)
+	}
+	if cfg.Executor.MaxPaperNum < 0 {
+		return fmt.Errorf("MAX_PAPER_NUM must be >= 0, got %d", cfg.Executor.MaxPaperNum)
+	}
+	if cfg.Runtime.RunTimeout <= 0 {
+		return fmt.Errorf("RUN_TIMEOUT must be > 0, got %s", cfg.Runtime.RunTimeout)
+	}
 
-	for i := 0; i < 10; i++ {
-		if !innermostEnvRegex.MatchString(content) {
-			break
+	for _, lim := range []struct {
+		name string
+		val  int
+	}{
+		{"LLM_RPM", cfg.LLM.RateLimit.RPM},
+		{"LLM_TPM", cfg.LLM.RateLimit.TPM},
+		{"LLM_RPD", cfg.LLM.RateLimit.RPD},
+		{"EMBEDDING_RPM", cfg.Reranker.RateLimit.RPM},
+		{"EMBEDDING_TPM", cfg.Reranker.RateLimit.TPM},
+		{"EMBEDDING_RPD", cfg.Reranker.RateLimit.RPD},
+	} {
+		if lim.val < 0 {
+			return fmt.Errorf("%s must be >= 0, got %d", lim.name, lim.val)
 		}
-		content = innermostEnvRegex.ReplaceAllStringFunc(content, func(match string) string {
-			inner := match[2 : len(match)-1] // strip "${" and "}"
-			inner = strings.TrimPrefix(inner, "oc.env:")
-			inner = strings.TrimPrefix(inner, "oc.decode:")
+	}
 
-			parts := strings.SplitN(inner, ",", 2)
-			varName := strings.TrimSpace(parts[0])
-
-			var resolvedVal string
-			var hasResolved bool
-
-			val, exists := os.LookupEnv(varName)
-			if exists && val != "" {
-				resolvedVal = val
-				hasResolved = true
-			} else if len(parts) == 2 {
-				defVal := strings.TrimSpace(parts[1])
-				if defVal == "null" {
-					resolvedVal = ""
-				} else {
-					resolvedVal = defVal
-				}
-				hasResolved = true
-			} else if varName == "true" || varName == "false" || isDigits(varName) {
-				resolvedVal = varName
-				hasResolved = true
+	if len(cfg.Executor.Sources) == 0 {
+		return fmt.Errorf("SOURCES must specify at least one source (arxiv, biorxiv, medrxiv)")
+	}
+	for _, src := range cfg.Executor.Sources {
+		switch src {
+		case "arxiv":
+			if len(cfg.Source.Arxiv.Categories) == 0 {
+				return fmt.Errorf("ARXIV_CATEGORIES is required when SOURCES includes arxiv")
 			}
-
-			if hasResolved {
-				// If the resolved value contains "${", protect it from re-expansion in outer passes
-				if strings.Contains(resolvedVal, "${") {
-					placeholderCounter++
-					ph := fmt.Sprintf("\x00ENV_VAL_%d\x00", placeholderCounter)
-					placeholders[ph] = resolvedVal
-					return ph
-				}
-				return resolvedVal
+		case "biorxiv":
+			if len(cfg.Source.Biorxiv.Categories) == 0 {
+				return fmt.Errorf("BIORXIV_CATEGORIES is required when SOURCES includes biorxiv")
 			}
-
-			return ""
-		})
-	}
-
-	for ph, val := range placeholders {
-		content = strings.ReplaceAll(content, ph, val)
-	}
-
-	return content
-}
-
-func finalizeAndValidate(cfg *Config) error {
-	applyConfigDefaultsAndFallbacks(cfg)
-
-	if cfg.Zotero.UserID == "???" || cfg.Zotero.UserID == "" {
-		return fmt.Errorf("zotero.user_id is required and not configured")
-	}
-	if cfg.Zotero.APIKey == "???" || cfg.Zotero.APIKey == "" {
-		return fmt.Errorf("zotero.api_key is required and not configured")
+		case "medrxiv":
+			if len(cfg.Source.Medrxiv.Categories) == 0 {
+				return fmt.Errorf("MEDRXIV_CATEGORIES is required when SOURCES includes medrxiv")
+			}
+		default:
+			return fmt.Errorf("unsupported source %q in SOURCES (allowed: arxiv, biorxiv, medrxiv)", src)
+		}
 	}
 
 	return nil
 }
 
-// LoadConfigFromDir loads config files from configDir, merging base.yaml (or default.yaml / config.yaml) and custom.yaml (if present)
-func LoadConfigFromDir(configDir string) (*Config, error) {
-	var cfg Config
-
-	basePath := filepath.Join(configDir, "base.yaml")
-	if _, err := os.Stat(basePath); os.IsNotExist(err) {
-		for _, alt := range []string{"default.yaml", "config.yaml"} {
-			p := filepath.Join(configDir, alt)
-			if _, err := os.Stat(p); err == nil {
-				basePath = p
-				break
-			}
-		}
-	}
-
-	baseBytes, err := readAndExpandFile(basePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load base config %s: %w", basePath, err)
-	}
-
-	if err := yaml.Unmarshal(baseBytes, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse base config: %w", err)
-	}
-
-	customPath := filepath.Join(configDir, "custom.yaml")
-	if _, err := os.Stat(customPath); err == nil {
-		customBytes, err := readAndExpandFile(customPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load custom config %s: %w", customPath, err)
-		}
-
-		if err := yaml.Unmarshal(customBytes, &cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse custom config: %w", err)
-		}
-	}
-
-	if err := finalizeAndValidate(&cfg); err != nil {
-		return nil, err
-	}
-
-	return &cfg, nil
+func envString(key string) string {
+	return strings.TrimSpace(os.Getenv(key))
 }
 
-// LoadConfigFromFile loads a single config file and expands env variables.
-func LoadConfigFromFile(path string) (*Config, error) {
-	var cfg Config
-	bytes, err := readAndExpandFile(path)
-	if err != nil {
-		return nil, err
+func envStringDefault(key, def string) string {
+	if v := envString(key); v != "" {
+		return v
 	}
-	if err := yaml.Unmarshal(bytes, &cfg); err != nil {
-		return nil, err
-	}
-
-	if err := finalizeAndValidate(&cfg); err != nil {
-		return nil, err
-	}
-
-	return &cfg, nil
+	return def
 }
 
-func applyConfigDefaultsAndFallbacks(cfg *Config) {
-	if cfg.Email.SMTPUser == "" {
-		if cfg.Email.SMTPUsername != "" {
-			cfg.Email.SMTPUser = cfg.Email.SMTPUsername
-		} else if u := os.Getenv("SMTP_USERNAME"); u != "" {
-			cfg.Email.SMTPUser = u
-		} else if u := os.Getenv("SMTP_USER"); u != "" {
-			cfg.Email.SMTPUser = u
-		} else {
-			cfg.Email.SMTPUser = cfg.Email.Sender
-		}
-	}
-
-	if cfg.Email.SMTPPort == 0 {
-		if portStr := os.Getenv("SMTP_PORT"); portStr != "" {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-				cfg.Email.SMTPPort = p
-			}
-		}
-		if cfg.Email.SMTPPort == 0 {
-			cfg.Email.SMTPPort = 465
-		}
-	}
-
-	if cfg.Email.SMTPServer == "" {
-		if s := os.Getenv("SMTP_SERVER"); s != "" {
-			cfg.Email.SMTPServer = s
-		}
-	}
-
-	if cfg.Email.Sender == "" {
-		if s := os.Getenv("SMTP_SENDER"); s != "" {
-			cfg.Email.Sender = s
-		} else if s := os.Getenv("SENDER"); s != "" {
-			cfg.Email.Sender = s
-		}
-	}
-
-	if cfg.Email.Receiver == "" {
-		if r := os.Getenv("SMTP_RECEIVER"); r != "" {
-			cfg.Email.Receiver = r
-		} else if r := os.Getenv("RECEIVER"); r != "" {
-			cfg.Email.Receiver = r
-		}
-	}
-
-	if cfg.Email.SenderPassword == "" {
-		if p := os.Getenv("SMTP_PASSWORD"); p != "" {
-			cfg.Email.SenderPassword = p
-		} else if p := os.Getenv("SENDER_PASSWORD"); p != "" {
-			cfg.Email.SenderPassword = p
-		}
-	}
-
-	// LLM API Key fallbacks
-	if cfg.LLM.API.Key == "" {
-		if k := os.Getenv("LLM_API_KEY"); k != "" {
-			cfg.LLM.API.Key = k
-		} else if k := os.Getenv("GEMINI_API_KEY"); k != "" {
-			cfg.LLM.API.Key = k
-		} else if k := os.Getenv("OPENAI_API_KEY"); k != "" {
-			cfg.LLM.API.Key = k
-		}
-	}
-
-	// LLM Base URL fallbacks
-	if cfg.LLM.API.BaseURL == "" {
-		if u := os.Getenv("LLM_BASE_URL"); u != "" {
-			cfg.LLM.API.BaseURL = u
-		} else if u := os.Getenv("OPENAI_API_BASE"); u != "" {
-			cfg.LLM.API.BaseURL = u
-		}
-	}
-
-	// LLM Model fallback
-	if cfg.LLM.GenerationKwargs.Model == "" {
-		if m := os.Getenv("LLM_MODEL"); m != "" {
-			cfg.LLM.GenerationKwargs.Model = m
-		}
-	}
-
-	// Reranker API Key fallbacks
-	if cfg.Reranker.API.Key == "" {
-		if k := os.Getenv("EMBEDDING_API_KEY"); k != "" {
-			cfg.Reranker.API.Key = k
-		} else if cfg.LLM.API.Key != "" {
-			cfg.Reranker.API.Key = cfg.LLM.API.Key
-		} else if k := os.Getenv("GEMINI_API_KEY"); k != "" {
-			cfg.Reranker.API.Key = k
-		}
-	}
-
-	// Reranker Base URL fallbacks
-	if cfg.Reranker.API.BaseURL == "" {
-		if u := os.Getenv("EMBEDDING_BASE_URL"); u != "" {
-			cfg.Reranker.API.BaseURL = u
-		} else if cfg.LLM.API.BaseURL != "" {
-			cfg.Reranker.API.BaseURL = cfg.LLM.API.BaseURL
-		} else if u := os.Getenv("OPENAI_API_BASE"); u != "" {
-			cfg.Reranker.API.BaseURL = u
-		}
-	}
-
-	// Reranker Model fallback
-	if cfg.Reranker.API.Model == "" {
-		if m := os.Getenv("EMBEDDING_MODEL"); m != "" {
-			cfg.Reranker.API.Model = m
-		}
-	}
-}
-
-func readAndExpandFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	bytes, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
-	}
-
-	expanded := ExpandEnv(string(bytes))
-	return []byte(expanded), nil
-}
-
-// GetEnvAsBool retrieves boolean from environment or returns default.
-func GetEnvAsBool(key string, defaultVal bool) bool {
-	val, exists := os.LookupEnv(key)
+func envCSV(key string, def []string) []string {
+	raw, exists := os.LookupEnv(key)
 	if !exists {
-		return defaultVal
+		if def == nil {
+			return nil
+		}
+		out := make([]string, len(def))
+		copy(out, def)
+		return out
 	}
-	b, err := strconv.ParseBool(val)
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func envCSVLower(key string, def []string) []string {
+	items := envCSV(key, def)
+	for i := range items {
+		items[i] = strings.ToLower(items[i])
+	}
+	return items
+}
+
+func envInt(key string, def int) (int, error) {
+	raw, exists := os.LookupEnv(key)
+	if !exists || strings.TrimSpace(raw) == "" {
+		return def, nil
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
-		return defaultVal
+		return 0, fmt.Errorf("invalid integer for %s: %q", key, raw)
 	}
-	return b
+	return v, nil
+}
+
+func envBool(key string, def bool) (bool, error) {
+	raw, exists := os.LookupEnv(key)
+	if !exists || strings.TrimSpace(raw) == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for %s: %q", key, raw)
+	}
+	return v, nil
+}
+
+func envDuration(key string, def time.Duration) (time.Duration, error) {
+	raw, exists := os.LookupEnv(key)
+	if !exists || strings.TrimSpace(raw) == "" {
+		return def, nil
+	}
+	v, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration for %s: %q", key, raw)
+	}
+	return v, nil
+}
+
+func envLogLevel(key string, def slog.Level) (slog.Level, error) {
+	raw := strings.ToLower(envString(key))
+	if raw == "" {
+		return def, nil
+	}
+	switch raw {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("invalid LOG_LEVEL %q (allowed: debug, info, warn, error)", raw)
+	}
 }

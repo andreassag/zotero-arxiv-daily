@@ -28,8 +28,10 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Vet
-        run: go vet ./...
+      - name: Vet (prod & debug)
+        run: |
+          go vet ./...
+          go vet -tags debug ./...
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
@@ -39,5 +41,8 @@ jobs:
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-      - name: Run tests
-        run: go test -v -cover ./...
+      - name: Run tests (prod)
+        run: go test -race -cover ./...
+
+      - name: Run tests (debug)
+        run: go test -tags debug -race ./...

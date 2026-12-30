@@ -28,7 +28,6 @@ type Paper struct {
 	Abstract     string   `json:"abstract"`
 	URL          string   `json:"url"`
 	PDFURL       string   `json:"pdf_url"`
-	FullText     string   `json:"full_text,omitempty"`
 	TLDR         string   `json:"tldr,omitempty"`
 	Affiliations []string `json:"affiliations,omitempty"`
 	Score        float64  `json:"score"`

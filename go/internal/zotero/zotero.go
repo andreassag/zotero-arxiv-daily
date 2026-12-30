@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -26,17 +26,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/config"
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
 )
 
-// CorpusPaper represents a paper fetched from Zotero.
-type CorpusPaper struct {
-	Title     string    `json:"title"`
-	Abstract  string    `json:"abstract"`
-	AddedDate time.Time `json:"added_date"`
-	Paths     []string  `json:"paths"`
-}
+const maxResponseBytes = 10 << 20 // 10 MB safety cap
 
-// Client is a client for the Zotero API.
+// Client is a client for the Zotero Web API.
 type Client struct {
 	httpClient *http.Client
 	userID     string
@@ -50,14 +47,16 @@ type Option func(*Client)
 // WithHTTPClient configures a custom http.Client.
 func WithHTTPClient(httpClient *http.Client) Option {
 	return func(c *Client) {
-		c.httpClient = httpClient
+		if httpClient != nil {
+			c.httpClient = httpClient
+		}
 	}
 }
 
 // WithBaseURL overrides the default Zotero API URL prefix.
 func WithBaseURL(baseURL string) Option {
 	return func(c *Client) {
-		c.baseURL = baseURL
+		c.baseURL = strings.TrimRight(baseURL, "/")
 	}
 }
 
@@ -67,7 +66,7 @@ func NewClient(userID, apiKey string, opts ...Option) *Client {
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		userID:     userID,
 		apiKey:     apiKey,
-		baseURL:    "https://api.zotero.org",
+		baseURL:    strings.TrimRight(config.ZoteroBaseURL(), "/"),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -75,7 +74,6 @@ func NewClient(userID, apiKey string, opts ...Option) *Client {
 	return c
 }
 
-// xml/json API mappings for collections
 type collectionData struct {
 	Name             string      `json:"name"`
 	ParentCollection interface{} `json:"parentCollection"` // string or bool (false)
@@ -86,7 +84,6 @@ type collectionResponse struct {
 	Data collectionData `json:"data"`
 }
 
-// xml/json API mappings for items
 type itemData struct {
 	Title        string   `json:"title"`
 	AbstractNote string   `json:"abstractNote"`
@@ -99,22 +96,19 @@ type itemResponse struct {
 	Data itemData `json:"data"`
 }
 
-// FetchCorpus retrieves conference papers, journal articles, and preprints from the user's Zotero database,
-// constructs collection paths, and filters out papers with empty abstracts.
-func (c *Client) FetchCorpus(ctx context.Context) ([]CorpusPaper, error) {
-	// 1. Fetch all collections
+// FetchCorpus retrieves conference papers, journal articles, and preprints from the user's Zotero library,
+// resolves collection paths, and filters out items with empty abstracts.
+func (c *Client) FetchCorpus(ctx context.Context) ([]model.CorpusPaper, error) {
 	collections, err := c.fetchAllCollections(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch collections: %w", err)
 	}
 
-	// Index collections by key for O(1) lookup
-	colMap := make(map[string]collectionResponse)
+	colMap := make(map[string]collectionResponse, len(collections))
 	for _, col := range collections {
 		colMap[col.Key] = col
 	}
 
-	// Define recursive path resolution function with cycle detection
 	var getCollectionPath func(string, map[string]bool) string
 	getCollectionPath = func(key string, visited map[string]bool) string {
 		if visited[key] {
@@ -126,51 +120,38 @@ func (c *Client) FetchCorpus(ctx context.Context) ([]CorpusPaper, error) {
 		}
 		visited[key] = true
 
-		// parentCollection can be a string key, or boolean false
-		parentKey := ""
-		if parentStr, ok := col.Data.ParentCollection.(string); ok {
-			parentKey = parentStr
-		}
-
-		if parentKey != "" {
-			parentPath := getCollectionPath(parentKey, visited)
-			if parentPath != "" {
+		if parentKey, ok := col.Data.ParentCollection.(string); ok && parentKey != "" {
+			if parentPath := getCollectionPath(parentKey, visited); parentPath != "" {
 				return parentPath + "/" + col.Data.Name
 			}
 		}
 		return col.Data.Name
 	}
 
-	// 2. Fetch all items
 	items, err := c.fetchAllItems(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch items: %w", err)
 	}
 
-	var corpus []CorpusPaper
+	corpus := make([]model.CorpusPaper, 0, len(items))
 	for _, item := range items {
-		// Filter papers without abstract Note (matches Python executor logic)
 		if item.Data.AbstractNote == "" {
 			continue
 		}
 
-		// Calculate collection paths
 		var paths []string
 		for _, colKey := range item.Data.Collections {
-			path := getCollectionPath(colKey, make(map[string]bool))
-			if path != "" {
+			if path := getCollectionPath(colKey, make(map[string]bool)); path != "" {
 				paths = append(paths, path)
 			}
 		}
 
-		// Parse date added
 		addedDate, err := time.Parse(time.RFC3339, item.Data.DateAdded)
 		if err != nil {
-			// Fallback: if time parsing fails, use current time
-			addedDate = time.Now()
+			addedDate = time.Now().UTC()
 		}
 
-		corpus = append(corpus, CorpusPaper{
+		corpus = append(corpus, model.CorpusPaper{
 			Title:     item.Data.Title,
 			Abstract:  item.Data.AbstractNote,
 			AddedDate: addedDate,
@@ -181,19 +162,27 @@ func (c *Client) FetchCorpus(ctx context.Context) ([]CorpusPaper, error) {
 	return corpus, nil
 }
 
+func (c *Client) newRequest(ctx context.Context, targetURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Zotero-API-Key", c.apiKey)
+	req.Header.Set("Zotero-API-Version", "3")
+	return req, nil
+}
+
 func (c *Client) fetchAllCollections(ctx context.Context) ([]collectionResponse, error) {
 	var allCollections []collectionResponse
 	start := 0
-	limit := 100
+	const limit = 100
 
 	for {
 		apiURL := fmt.Sprintf("%s/users/%s/collections?start=%d&limit=%d", c.baseURL, c.userID, start, limit)
-		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+		req, err := c.newRequest(ctx, apiURL)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Zotero-API-Key", c.apiKey)
-		req.Header.Set("Zotero-API-Version", "3")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -201,13 +190,13 @@ func (c *Client) fetchAllCollections(ctx context.Context) ([]collectionResponse,
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 			resp.Body.Close()
 			return nil, fmt.Errorf("HTTP status %d fetching collections: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
 		var page []collectionResponse
-		err = json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(&page)
+		err = json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&page)
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
@@ -230,52 +219,46 @@ func (c *Client) fetchAllCollections(ctx context.Context) ([]collectionResponse,
 func (c *Client) fetchAllItems(ctx context.Context) ([]itemResponse, error) {
 	var allItems []itemResponse
 	start := 0
-	limit := 100
-
-	// Item types we want: conferencePaper || journalArticle || preprint
-	itemTypes := "conferencePaper || journalArticle || preprint"
+	const limit = 100
+	const itemTypes = "conferencePaper || journalArticle || preprint"
 
 	for {
-		baseURL, err := url.Parse(c.baseURL)
+		u, err := url.Parse(c.baseURL)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse base URL: %w", err)
 		}
-		baseURL.Path = fmt.Sprintf("/users/%s/items", c.userID)
-		query := baseURL.Query()
-		query.Set("itemType", itemTypes)
-		query.Set("start", strconv.Itoa(start))
-		query.Set("limit", strconv.Itoa(limit))
-		baseURL.RawQuery = query.Encode()
-		apiURL := baseURL.String()
-		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+		u.Path = strings.TrimRight(u.Path, "/") + fmt.Sprintf("/users/%s/items", c.userID)
+		q := u.Query()
+		q.Set("itemType", itemTypes)
+		q.Set("start", strconv.Itoa(start))
+		q.Set("limit", strconv.Itoa(limit))
+		u.RawQuery = q.Encode()
+
+		req, err := c.newRequest(ctx, u.String())
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Zotero-API-Key", c.apiKey)
-		req.Header.Set("Zotero-API-Version", "3")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
 
-		// Zotero supports Total-Results header which we can check, but standard limit check is fine.
-		totalResultsHeader := resp.Header.Get("Total-Results")
 		totalResults := -1
-		if totalResultsHeader != "" {
-			if tr, err := strconv.Atoi(totalResultsHeader); err == nil {
+		if h := resp.Header.Get("Total-Results"); h != "" {
+			if tr, err := strconv.Atoi(h); err == nil {
 				totalResults = tr
 			}
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 			resp.Body.Close()
 			return nil, fmt.Errorf("HTTP status %d fetching items: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
 		var page []itemResponse
-		err = json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(&page)
+		err = json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&page)
 		resp.Body.Close()
 		if err != nil {
 			return nil, err

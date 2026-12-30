@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/config"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
@@ -53,7 +54,16 @@ func TestRenderEmail(t *testing.T) {
 		},
 	}
 
-	html := RenderEmail(papers)
+	startDate := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	endDate := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	html := RenderEmail(papers, startDate, endDate)
+
+	if !strings.Contains(html, "Weekly Research Digest") {
+		t.Errorf("Expected 'Weekly Research Digest' heading in rendered email")
+	}
+	if !strings.Contains(html, "Dec 23 – Dec 30, 2026") {
+		t.Errorf("Expected date range 'Dec 23 – Dec 30, 2026' in rendered email")
+	}
 
 	// 1. Check title markdown rendering
 	if !strings.Contains(html, "<em>Escherichia coli</em> and <em>Homo sapiens</em>") {
@@ -90,9 +100,14 @@ func TestRenderEmail(t *testing.T) {
 }
 
 func TestRenderEmptyEmail(t *testing.T) {
-	html := RenderEmail(nil)
-	if !strings.Contains(html, "No Papers Found Today") {
-		t.Errorf("Expected 'No Papers Found Today' in empty email, got: %s", html)
+	startDate := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	endDate := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+	html := RenderEmail(nil, startDate, endDate)
+	if !strings.Contains(html, "No Papers Found This Week") {
+		t.Errorf("Expected 'No Papers Found This Week' in empty email, got: %s", html)
+	}
+	if !strings.Contains(html, "Dec 28, 2026 – Jan 4, 2027") {
+		t.Errorf("Expected cross-year date range in empty email, got: %s", html)
 	}
 	if !strings.Contains(html, "☕") {
 		t.Errorf("Expected coffee emoji in empty email, got: %s", html)
@@ -178,12 +193,12 @@ func TestBuildMIMEMessageHeaderSanitization(t *testing.T) {
 
 func TestAddressFormatting(t *testing.T) {
 	// Plain email
-	if got := formatAddressHeader("GitHub Action", "bot@example.com"); got != "GitHub Action <bot@example.com>" {
-		t.Errorf("Expected 'GitHub Action <bot@example.com>', got: %s", got)
+	if got := formatAddressHeader("Zotero Digest", "bot@example.com"); got != "Zotero Digest <bot@example.com>" {
+		t.Errorf("Expected 'Zotero Digest <bot@example.com>', got: %s", got)
 	}
 
 	// Already formatted name and email
-	if got := formatAddressHeader("GitHub Action", "Custom Bot <custom@example.com>"); got != "Custom Bot <custom@example.com>" {
+	if got := formatAddressHeader("Zotero Digest", "Custom Bot <custom@example.com>"); got != "Custom Bot <custom@example.com>" {
 		t.Errorf("Expected 'Custom Bot <custom@example.com>', got: %s", got)
 	}
 
@@ -299,7 +314,9 @@ func TestSendEmailMockSMTP(t *testing.T) {
 		SMTPPort:   port,
 	}
 
-	err = SendEmail(cfg, "<h1>Hello World</h1><p>This is a test email digest.</p>")
+	startDate := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	endDate := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	err = SendEmail(cfg, "<h1>Hello World</h1><p>This is a test email digest.</p>", startDate, endDate)
 	if err != nil {
 		t.Fatalf("SendEmail failed: %v", err)
 	}
@@ -334,7 +351,9 @@ func TestSendEmailIPv6AddressFormatting(t *testing.T) {
 		SMTPPort:   port,
 	}
 
-	err := SendEmail(cfg, "<p>IPv6 address formatting test</p>")
+	startDate := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	endDate := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	err := SendEmail(cfg, "<p>IPv6 address formatting test</p>", startDate, endDate)
 	if err == nil {
 		t.Fatalf("expected dial error to closed IPv6 port, got nil")
 	}

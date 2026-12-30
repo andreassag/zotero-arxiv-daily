@@ -1,23 +1,26 @@
-# Zotero-arXiv-Daily
+# Zotero-arXiv-Daily (Weekly Research Digest)
 
 [![CI](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/ci.yml/badge.svg)](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/ci.yml)
 [![Gitleaks](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/gitleaks.yml)
 [![CodeQL](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/codeql.yml/badge.svg)](https://github.com/andreassag/zotero-arxiv-daily/actions/workflows/codeql.yml)
-[![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
 
-**Zotero-arXiv-Daily** is an automated, high-performance Go application that delivers personalized daily research digests directly to your inbox. It synchronizes with your personal Zotero reference library, monitors preprint repositories, and uses semantic vector embeddings and LLMs to surface, rank, and summarize the papers most relevant to your research.
+**Zotero-arXiv-Daily** is a lightweight, statically compiled Go service designed to run weekly on **Scaleway Serverless Containers**. It syncs your personal Zotero reference library, retrieves the past week's preprints from **arXiv**, **bioRxiv**, and **medRxiv**, ranks them using a memory-efficient streaming weighted-centroid embedding scorer, summarizes top papers with an LLM, resolves author affiliations concurrently, and emails a responsive HTML **Weekly Research Digest**.
 
 ---
 
 ## Features
 
-- **Multi-Source Preprint Ingestion**: Monitors daily releases from **arXiv** (with category cross-listing support), **bioRxiv**, and **medRxiv**.
-- **Semantic Relevance Ranking**: Computes vector cosine similarity between newly published abstracts and your Zotero corpus (via Gemini or OpenAI-compatible embedding models), weighted by the recency of addition to your library.
-- **AI-Powered TL;DR Summaries**: Generates high-yield, structured paper summaries with LLMs (Google Gemini, OpenAI GPT-4o, DeepSeek, etc.).
-- **Built-in Rate Limiting**: Token-bucket rate limiters enforce requests-per-minute (RPM), tokens-per-minute (TPM), and requests-per-day (RPD) to eliminate API throttling and prevent account lockouts.
-- **Rich HTML Email Digest**: Formats abstracts with full Markdown rendering (proper formatting of italics, bolding, math symbols, and code), author affiliations (resolved via OpenAlex and bioRxiv APIs), direct PDF links, and linked code implementations.
-- **Fast, Native Go Engine**: Statically compiled binary with minimal memory footprint and zero external runtime dependencies.
+- **Weekly Multi-Source Preprint Ingestion**: Rolling `LOOKBACK_DAYS` (default `7`) paginated retrieval from:
+  - **arXiv** via the Export API (`submittedDate` range + `primary_category` filtering when cross-lists are disabled)
+  - **bioRxiv & medRxiv** via paginated `/details/{server}/{start}/{end}/{cursor}` API calls with DOI version deduplication and a full-window RSS fallback
+- **Exact Streaming Weighted-Centroid Reranking**: Streams embeddings in fixed batches of 32 and computes recency-weighted cosine similarity in $O((N+M)\cdot D)$ time and $O(\text{batchSize}\cdot D)$ memory (mathematically identical to pairwise scoring).
+- **AI-Powered TL;DR Summaries & Rate Limiting**: Generates concise summaries with sliding-window RPM/TPM/RPD rate limiting.
+- **Concurrent Affiliation Resolution**: Resolves HTML meta tags and OpenAlex institutions in a bounded worker pool while generating TL;DRs, falling back to the LLM only when web lookup returns empty.
+- **Scaleway Serverless Container Ready**: HTTP server (`0.0.0.0:$PORT`, `POST /` CRON handler with overlap protection, `GET /healthz` probe, JSON structured logs for Cockpit, graceful `SIGTERM` shutdown for `min_scale = 0`).
+- **Zero Debug Overhead in Production**: Debug/dry-run helpers (`DEBUG` 10-paper cap, `NO_EMAIL`, `SAVE_EMAIL_PATH`, embedding JSON dumps) live behind Go build tag `//go:build debug` and are completely compiled out of the production `scratch` image.
+- **Pure Environment-Variable Configuration**: No YAML files or runtime template expansion; credentials and tunable knobs come from env vars, while stable API URLs and constants are embedded directly in code.
 
 ---
 
@@ -25,180 +28,131 @@
 
 ```mermaid
 flowchart LR
-    subgraph Input
-        A[Zotero Library]
-        B[arXiv / bioRxiv / medRxiv]
-    end
-
-    subgraph Processing
-        C[Embedding Engine]
-        D[Recency-Weighted Similarity Ranking]
-        E[LLM Summarization & Rate Limiter]
-    end
-
-    subgraph Output
-        F[HTML Email Digest / Artifacts]
-    end
-
-    A --> C
-    B --> C
-    C --> D
-    D --> E
-    E --> F
+    Cron["Scaleway CRON Trigger\n(Weekly UTC)"] -->|POST /| HTTP["HTTP Server (:8080)\n/healthz + SIGTERM"]
+    HTTP --> Exec["Executor"]
+    Exec --> Zot["Zotero Web API\n(Collections & Items)"]
+    Exec --> Ret["7-Day Paginated Retrievers\n(arXiv / bioRxiv / medRxiv)"]
+    Zot --> Rank["Streaming Weighted-Centroid\nReranker (batches of 32)"]
+    Ret --> Rank
+    Rank --> TopK["Top MAX_PAPER_NUM"]
+    TopK --> LLM["Rate-Limited LLM TL;DRs"]
+    TopK --> Aff["Concurrent Web/OpenAlex\nAffiliations + LLM Fallback"]
+    LLM --> Mail["Weekly HTML Digest (SMTP)"]
+    Aff --> Mail
+    Mail -->|HTTP 200 / 500| Cron
 ```
-
-1. **Sync**: Queries your Zotero library collections (with optional include/exclude glob path filtering) and fetches preprints released in the target window.
-2. **Embed & Score**: Generates semantic embeddings for paper abstracts and calculates recency-decay weighted similarity scores against your Zotero items.
-3. **Summarize**: Prompts an LLM under strict rate limits to generate concise TL;DR takeaways for the top candidate papers.
-4. **Deliver**: Builds a responsive HTML digest complete with resolved author affiliations and sends it via SMTP, or saves it locally when run in test mode.
 
 ---
 
-## Quick Start (GitHub Actions)
+## Quick Start (Scaleway Serverless Containers)
 
-Deploy the digest as a scheduled GitHub Actions workflow with zero dedicated infrastructure.
+See **[docs/scaleway.md](docs/scaleway.md)** for the full step-by-step guide (Registry push, IAM privacy, CRON trigger setup, billing/shutdown behavior, and full benchmark tables).
 
-### 1. Configure Repository Secrets
+```bash
+# 1. Build and push the production linux/amd64 scratch image
+docker build --platform linux/amd64 -t rg.fr-par.scw.cloud/<namespace>/zotero-arxiv-daily:latest .
+docker push rg.fr-par.scw.cloud/<namespace>/zotero-arxiv-daily:latest
 
-Add the following credentials under **Settings > Secrets and variables > Actions > Secrets**:
-
-| Secret | Description | Example |
-| :--- | :--- | :--- |
-| `ZOTERO_ID` | Numeric Zotero User ID ([Zotero API Settings](https://www.zotero.org/settings/keys)) | `12345678` |
-| `ZOTERO_KEY` | Zotero API key with read permissions | `AB5tZ877...` |
-| `SMTP_SERVER` | SMTP host of your email provider | `smtp.gmail.com` |
-| `SMTP_PORT` | SMTP port (`587` for STARTTLS or `465` for SSL) | `587` |
-| `SMTP_USERNAME` | SMTP authentication username / account email | `user@example.com` |
-| `SMTP_PASSWORD` | SMTP password or app-specific password | `xxxx-xxxx-xxxx` |
-| `SMTP_SENDER` | Sender email address | `digest@example.com` |
-| `SMTP_RECEIVER` | Destination email address | `you@example.com` |
-| `LLM_API_KEY` | API Key for LLM models | `AIzaSy...` |
-| `EMBEDDING_API_KEY` | API Key for embeddings models | `AIzaSy...` |
-
-### 2. Configure Settings
-
-Customize `config/config.yaml` or set the repository variable `CUSTOM_CONFIG`:
-
-```yaml
-zotero:
-  user_id: ${oc.env:ZOTERO_ID}
-  api_key: ${oc.env:ZOTERO_KEY}
-  include_path: null # Filter collections: ["2026/survey/**", "reading-group/**"]
-
-source:
-  arxiv:
-    category: ["cs.AI", "cs.LG", "cs.CL", "cs.CV"]
-    include_cross_list: false
-  biorxiv:
-    category: ["bioinformatics", "genomics", "synthetic biology"]
-  medrxiv:
-    category: null
-
-email:
-  sender: ${oc.env:SMTP_SENDER}
-  receiver: ${oc.env:SMTP_RECEIVER}
-  smtp_server: ${oc.env:SMTP_SERVER}
-  smtp_port: ${oc.decode:${oc.env:SMTP_PORT}}
-  smtp_username: ${oc.env:SMTP_USERNAME}
-  sender_password: ${oc.env:SMTP_PASSWORD}
-
-llm:
-  api:
-    key: ${oc.env:LLM_API_KEY}
-    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
-  generation_kwargs:
-    model: gemini-3.8-flash
-    max_tokens: 65536
-  language: English
-  rate_limit:
-    rpm: 5
-    tpm: 250000
-    rpd: 20
-
-reranker:
-  api:
-    key: ${oc.env:EMBEDDING_API_KEY}
-    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
-    model: gemini-embedding-2
-    batch_size: 32
-  rate_limit:
-    rpm: 100
-    tpm: 30000
-    rpd: 1000
-
-executor:
-  debug: ${oc.decode:${oc.env:DEBUG}}
-  send_empty: false
-  max_paper_num: 100
-  source: ["arxiv", "biorxiv"]
+# 2. Deploy as a private Serverless Container:
+#    - Resources:       256 MB RAM / 140 mvCPU (recommended; see Sizing below)
+#    - Min / Max scale: 0 / 1
+#    - Port / Health:   8080, GET /healthz
+#    - Timeout:         3600s (pair with RUN_TIMEOUT=55m)
+#    - Runtime env:     GOMEMLIMIT=200MiB, GOMAXPROCS=1
+#    - CRON trigger:    0 7 * * 1 (UTC) -> POST /
 ```
 
-### 3. Schedule & Trigger
+### Recommended Sizing (Measured)
 
-- The default workflow runs daily at 22:00 UTC via `.github/workflows/main.yml`.
-- Trigger manually at any time under **Actions > Send-emails-daily > Run workflow**.
-- Use `.github/workflows/test-no-email.yml` for non-destructive dry-run testing.
+Benchmarked with `make bench-e2e` (Linux kernel cgroup v2 `MemoryMax`, `MemorySwapMax=0`, `CPUQuota`, 3072-dim embeddings, unthrottled mock APIs):
+
+| Workload | Scaleway Tier | `GOMEMLIMIT` | Peak RAM (cgroup / RSS) | Unthrottled Run Time | Est. Monthly Free-Tier Usage* |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Typical (`300` Zotero / `500` bioRxiv) | **`256 MB / 140 mvCPU`** *(recommended)* | `200MiB` | 19.8 / 31.7 MiB | 7.1 s | ~0.23% RAM / ~0.25% vCPU |
+| Stress (`1500` Zotero / `2000` bioRxiv + `500` arXiv) | `256 MB / 140 mvCPU` | `200MiB` | 36.3 / 48.4 MiB | 31.8 s | ~0.23% RAM / ~0.25% vCPU |
+| Minimum budget tier | `128 MB / 70 mvCPU` | `96MiB` | 19.9–35.6 / 31.9–47.0 MiB | 15.1–65.1 s | ~0.11% RAM / ~0.13% vCPU |
+
+*\*Assuming 4 weekly runs/month × 15 min active execution (dominated by Gemini rate limits) vs. Scaleway's 400k GB-s / 200k vCPU-s monthly free tier. Stripped production binary size: **24.66 MiB**.*
 
 ---
 
-## Local Development
+## Configuration Reference
+
+All configuration is injected via environment variables (copy [.env.example](.env.example) for local runs). Stable URLs (Gemini, Zotero, arXiv, bioRxiv/medRxiv, OpenAlex), `LLMMaxTokens` (`65536`), and `EmbeddingBatchSize` (`32`) are embedded directly in code.
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `ZOTERO_ID` | Yes | — | Numeric Zotero User ID |
+| `ZOTERO_KEY` | Yes | — | Zotero API key with read permissions |
+| `LLM_API_KEY` | Yes | — | API key for Gemini OpenAI-compatible LLM endpoint |
+| `EMBEDDING_API_KEY` | No | `LLM_API_KEY` | Optional separate API key for embeddings |
+| `SMTP_SERVER` | Yes* | — | SMTP host (e.g., `smtp.tem.scaleway.com`) |
+| `SMTP_PORT` | No | `587` | `587` (STARTTLS), `465` (implicit TLS), or `25` |
+| `SMTP_USERNAME` | No | `SMTP_SENDER` *(if password set)* | SMTP auth username |
+| `SMTP_PASSWORD` | No | *(empty)* | SMTP password/token |
+| `SMTP_SENDER` | Yes* | — | Sender address |
+| `SMTP_RECEIVER` | Yes* | — | Comma-separated recipient address(es) |
+| `SOURCES` | No | `biorxiv` | Comma-separated: `arxiv`, `biorxiv`, `medrxiv` |
+| `LOOKBACK_DAYS` | No | `7` | Rolling fetch window in days |
+| `BIORXIV_CATEGORIES` | If enabled | 6 bio defaults | Comma-separated bioRxiv subjects |
+| `ARXIV_CATEGORIES` | If enabled | — | Comma-separated arXiv categories (e.g., `cs.AI,cs.LG`) |
+| `ARXIV_INCLUDE_CROSS_LIST` | No | `false` | Include cross-listed arXiv papers |
+| `MEDRXIV_CATEGORIES` | If enabled | — | Comma-separated medRxiv subjects |
+| `ZOTERO_INCLUDE_PATH` | No | — | Comma-separated collection glob includes |
+| `ZOTERO_IGNORE_PATH` | No | — | Comma-separated collection glob excludes |
+| `LLM_MODEL` | No | `gemini-3.8-flash` | LLM model name for TL;DRs |
+| `LLM_LANGUAGE` | No | `English` | Summary output language |
+| `LLM_RPM` / `LLM_TPM` / `LLM_RPD` | No | `5` / `250000` / `20` | LLM rate limits (`0` disables a limit) |
+| `EMBEDDING_MODEL` | No | `gemini-embedding-2` | Embedding model name |
+| `EMBEDDING_RPM` / `EMBEDDING_TPM` / `EMBEDDING_RPD` | No | `100` / `30000` / `1000` | Embedding rate limits (`0` disables a limit) |
+| `MAX_PAPER_NUM` | No | `100` | Max ranked papers included in the digest |
+| `SEND_EMPTY` | No | `false` | Send an email even when no papers match |
+| `PORT` | No | `8080` | HTTP server listen port |
+| `LOG_LEVEL` | No | `info` | `debug`, `info`, `warn`, `error` |
+| `RUN_TIMEOUT` | No | `55m` | Max single digest execution duration |
+
+*\*Required unless running a `-tags debug` binary with `NO_EMAIL=true`.*
+
+---
+
+## Local Development & Benchmarking
 
 ### Prerequisites
 
-- [Go](https://go.dev/) 1.24+
+- [Go](https://go.dev/) 1.26+
 - `make`
-- *(Optional)* [gh act](https://github.com/nektos/act) for local workflow simulation
+- *(Optional)* Docker (for `make docker-build` / `make bench-docker`)
 
 ### Getting Started
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/andreassag/zotero-arxiv-daily.git
-cd zotero-arxiv-daily
-
-# 2. Configure local environment
 cp .env.example .env
 # Edit .env with your credentials
 
-# 3. Setup git hooks (enforces Conventional Commits & secret scanning)
 make setup-hooks
-
-# 4. Build and test
-make build
 make test
-
-# 5. Run locally in dry-run mode (outputs HTML without sending emails)
-make run-no-email
+make run-no-email   # Builds with -tags debug -once, skips SMTP, saves email_output.html
 ```
 
 ### Makefile Reference
 
 | Target | Description |
 | :--- | :--- |
-| `make build` | Builds the Go binary to `bin/zotero-arxiv-daily` |
-| `make run` | Runs the application using local config and credentials |
-| `make run-no-email` | Runs dry-run (`NO_EMAIL=true`) and saves output to `email_output.html` |
-| `make test` | Executes all unit tests |
-| `make test-coverage` | Runs unit tests and generates HTML coverage report at `coverage/coverage.html` |
-| `make fmt` | Formats all Go source files with `gofmt` |
-| `make vet` | Examines Go source code for suspicious constructs |
-| `make lint` | Runs `golangci-lint` static analysis suite |
-| `make vulncheck` | Scans dependencies for known vulnerabilities with `govulncheck` |
-| `make gitleaks` | Detects secrets and credentials across git history with `gitleaks` |
-| `make release-snapshot` | Validates multi-platform packaging via `goreleaser` |
-| `make setup-hooks` | Configures repository Git hooks (`.githooks/`) |
-| `make clean` | Cleans build binaries, coverage reports, and snapshot artifacts |
-| `make act-test-no-email`| Simulates the GitHub Actions test workflow locally via Docker |
-
----
-
-## Quality & Security
-
-- **Static Analysis & CodeQL**: Automated CodeQL scanning analyzing Go source code for security vulnerabilities and code quality issues.
-- **Vulnerability Auditing**: Integrated `govulncheck` in CI and local workflow checks.
-- **Secret Protection**: Configured `gitleaks-action` in CI and local `pre-commit` hooks to prevent committing secrets or `.env` files.
-- **Conventional Commits**: Enforced via `.githooks/commit-msg` to ensure structured commit history and automated changelogs.
-- **Cross-Platform Releases**: Pre-compiled binaries for Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), and Windows (`amd64`, `arm64`) generated by GoReleaser on semantic version tags (`v*`).
+| `make build` | Build production static binary (`bin/zotero-arxiv-daily`, zero debug code) |
+| `make build-debug` | Build debug/dry-run binary (`-tags debug`) |
+| `make run` | Run once locally (`-once`) loading `.env` |
+| `make run-server` | Run the Scaleway-compatible HTTP server locally on `:8080` |
+| `make run-no-email` | Dry-run (`-tags debug -once`, `NO_EMAIL=true`, saves `email_output.html`) |
+| `make docker-build` | Build the production `scratch` Docker image (`linux/amd64`) |
+| `make test` | Run unit tests with `-race` for both production and `-tags debug` builds |
+| `make test-coverage` | Generate HTML coverage report at `coverage/coverage.html` |
+| `make bench` | Run Go microbenchmarks for reranker and email encoding |
+| `make bench-e2e` | Run unprivileged Linux cgroup v2 benchmark across Scaleway tiers |
+| `make bench-docker` | Run cgroup benchmark inside the `scratch` Docker image |
+| `make fmt` / `make vet` / `make lint` | Format, vet (default, `debug`, `bench`), and run `golangci-lint` |
+| `make vulncheck` / `make gitleaks` | Vulnerability and secret scanning |
+| `make release-snapshot` | Validate GoReleaser packaging without publishing |
+| `make clean` | Clean build binaries, coverage reports, and temp artifacts |
 
 ---
 

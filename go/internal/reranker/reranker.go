@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -18,151 +18,161 @@ package reranker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"log/slog"
 	"math"
-	"os"
 	"sort"
-	"strings"
 
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/debugtools"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/llm"
 	"github.com/exTerEX/zotero-arxiv-daily/go/internal/model"
 )
 
-type Reranker struct {
-	llmClient *llm.Client
-	modelName string
-	batchSize int
+// EmbeddingClient abstracts batch embedding retrieval for testing and benchmarking.
+type EmbeddingClient interface {
+	GetEmbeddings(ctx context.Context, texts []string, model string, batchSize int) ([][]float64, error)
 }
 
+// Reranker ranks candidate papers against a Zotero corpus using a streaming weighted centroid.
+type Reranker struct {
+	embedClient EmbeddingClient
+	modelName   string
+	batchSize   int
+}
+
+// New creates a Reranker backed by the given LLM client.
 func New(llmClient *llm.Client, modelName string, batchSize int) *Reranker {
+	return NewWithClient(llmClient, modelName, batchSize)
+}
+
+// NewWithClient creates a Reranker backed by any EmbeddingClient implementation.
+func NewWithClient(embedClient EmbeddingClient, modelName string, batchSize int) *Reranker {
 	return &Reranker{
-		llmClient: llmClient,
-		modelName: modelName,
-		batchSize: batchSize,
+		embedClient: embedClient,
+		modelName:   modelName,
+		batchSize:   batchSize,
 	}
 }
 
-// Rerank scores and sorts the candidates based on cosine similarity to the corpus,
-// applying a logarithmic time-decay weighting to older corpus papers.
+// Rerank scores and sorts candidates by recency-weighted cosine similarity against the corpus.
+//
+// Because dot products are linear, the weighted sum over all normalized corpus vectors equals
+// the dot product against a single weighted centroid vector:
+//
+//	sum_k w_k (c_j · z_k) = c_j · (sum_k w_k z_k)
+//
+// Streaming batches reduces memory from O((N+M)·D) to O(batchSize·D) and compute from O(N·M·D)
+// to O((N+M)·D) with mathematically identical results.
 func (r *Reranker) Rerank(ctx context.Context, candidates []model.Paper, corpus []model.CorpusPaper) ([]model.Paper, error) {
 	if len(candidates) == 0 || len(corpus) == 0 {
-		for i := range candidates {
-			candidates[i].Score = 0.0
+		scored := make([]model.Paper, len(candidates))
+		copy(scored, candidates)
+		for i := range scored {
+			scored[i].Score = 0.0
 		}
-		return candidates, nil
+		return scored, nil
 	}
 
-	// 1. Sort corpus by date descending (newest first)
+	// 1. Sort corpus newest-first and compute normalized logarithmic recency weights.
 	sortedCorpus := make([]model.CorpusPaper, len(corpus))
 	copy(sortedCorpus, corpus)
 	sort.Slice(sortedCorpus, func(i, j int) bool {
 		return sortedCorpus[i].AddedDate.After(sortedCorpus[j].AddedDate)
 	})
 
-	// 2. Compute time decay weights
 	weights := make([]float64, len(sortedCorpus))
 	var weightSum float64
 	for i := range sortedCorpus {
-		weights[i] = 1.0 / (1.0 + math.Log10(float64(i+1)))
-		weightSum += weights[i]
+		w := 1.0 / (1.0 + math.Log10(float64(i+1)))
+		weights[i] = w
+		weightSum += w
 	}
-	// Normalize weights
 	for i := range weights {
 		weights[i] /= weightSum
 	}
 
-	// 3. Save debug input data if DEBUG mode is enabled
-	if isDebugEnabled() {
-		saveEmbeddingInputData(candidates, sortedCorpus)
+	// 2. Optional debug dump (compiled out in production builds).
+	debugtools.DumpEmbeddingInputs(candidates, sortedCorpus)
+
+	batchSize := r.batchSize
+	if batchSize <= 0 {
+		batchSize = 32
 	}
 
-	// 4. Fetch embeddings for candidates and corpus abstracts
-	var texts []string
-	for _, c := range candidates {
-		texts = append(texts, c.Abstract)
-	}
-	for _, c := range sortedCorpus {
-		texts = append(texts, c.Abstract)
+	// 3. Stream corpus embeddings into the weighted centroid.
+	var centroid []float64
+	batchTexts := make([]string, 0, batchSize)
+
+	for start := 0; start < len(sortedCorpus); start += batchSize {
+		end := start + batchSize
+		if end > len(sortedCorpus) {
+			end = len(sortedCorpus)
+		}
+		batchTexts = batchTexts[:0]
+		for i := start; i < end; i++ {
+			batchTexts = append(batchTexts, sortedCorpus[i].Abstract)
+		}
+
+		embeds, err := r.embedClient.GetEmbeddings(ctx, batchTexts, r.modelName, len(batchTexts))
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch corpus embeddings: %w", err)
+		}
+		if len(embeds) < len(batchTexts) {
+			return nil, fmt.Errorf("embedding service returned %d embeddings, expected %d", len(embeds), len(batchTexts))
+		}
+
+		for i, vec := range embeds[:len(batchTexts)] {
+			if len(vec) == 0 {
+				continue
+			}
+			if centroid == nil {
+				centroid = make([]float64, len(vec))
+			} else if len(vec) != len(centroid) {
+				return nil, fmt.Errorf("mismatched embedding dimension: got %d, expected %d", len(vec), len(centroid))
+			}
+			normalizeInPlace(vec)
+			w := weights[start+i]
+			for d := range centroid {
+				centroid[d] += vec[d] * w
+			}
+		}
 	}
 
-	embeddings, err := r.llmClient.GetEmbeddings(ctx, texts, r.modelName, r.batchSize)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch embeddings: %w", err)
-	}
-
-	if len(embeddings) < len(texts) {
-		return nil, fmt.Errorf("embedding service returned %d embeddings, expected %d", len(embeddings), len(texts))
-	}
-
-	candidateEmbeds := embeddings[:len(candidates)]
-	corpusEmbeds := embeddings[len(candidates):]
-
-	// 5. Normalize embedding vectors
-	normCandidateEmbeds := make([][]float64, len(candidateEmbeds))
-	for i, emb := range candidateEmbeds {
-		normCandidateEmbeds[i] = normalize(emb)
-	}
-
-	normCorpusEmbeds := make([][]float64, len(corpusEmbeds))
-	for i, emb := range corpusEmbeds {
-		normCorpusEmbeds[i] = normalize(emb)
-	}
-
-	// 6. Calculate scores with time decay
+	// 4. Stream candidate embeddings and score against the centroid.
 	scoredCandidates := make([]model.Paper, len(candidates))
 	copy(scoredCandidates, candidates)
 
-	for j := range scoredCandidates {
-		var totalSim float64
-		for k := range sortedCorpus {
-			sim := dotProduct(normCandidateEmbeds[j], normCorpusEmbeds[k])
-			totalSim += sim * weights[k]
+	if len(centroid) > 0 {
+		for start := 0; start < len(scoredCandidates); start += batchSize {
+			end := start + batchSize
+			if end > len(scoredCandidates) {
+				end = len(scoredCandidates)
+			}
+			batchTexts = batchTexts[:0]
+			for i := start; i < end; i++ {
+				batchTexts = append(batchTexts, scoredCandidates[i].Abstract)
+			}
+
+			embeds, err := r.embedClient.GetEmbeddings(ctx, batchTexts, r.modelName, len(batchTexts))
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch candidate embeddings: %w", err)
+			}
+			if len(embeds) < len(batchTexts) {
+				return nil, fmt.Errorf("embedding service returned %d embeddings, expected %d", len(embeds), len(batchTexts))
+			}
+
+			for i, vec := range embeds[:len(batchTexts)] {
+				normalizeInPlace(vec)
+				scoredCandidates[start+i].Score = dotProduct(vec, centroid) * 10.0
+			}
 		}
-		scoredCandidates[j].Score = totalSim * 10.0
 	}
 
-	// 7. Sort by score descending
+	// 5. Sort by score descending.
 	sort.Slice(scoredCandidates, func(i, j int) bool {
 		return scoredCandidates[i].Score > scoredCandidates[j].Score
 	})
 
 	return scoredCandidates, nil
-}
-
-func isDebugEnabled() bool {
-	dbg := strings.ToLower(os.Getenv("DEBUG"))
-	return dbg == "true" || dbg == "1" || dbg == "yes"
-}
-
-func saveEmbeddingInputData(candidates []model.Paper, corpus []model.CorpusPaper) {
-	if err := os.MkdirAll("outputs", 0755); err != nil {
-		slog.Warn("Failed to create outputs directory for debug data", "error", err)
-		return
-	}
-
-	s1 := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		s1 = append(s1, c.Abstract)
-	}
-	s1Bytes, err := json.MarshalIndent(s1, "", "  ")
-	if err == nil {
-		if err := os.WriteFile("outputs/embedding_input_s1.json", s1Bytes, 0600); err == nil {
-			slog.Debug("Saved candidate abstracts to outputs/embedding_input_s1.json")
-		}
-	}
-
-	s2 := make([]string, 0, len(corpus))
-	for _, c := range corpus {
-		s2 = append(s2, c.Abstract)
-	}
-	s2Bytes, err := json.MarshalIndent(s2, "", "  ")
-	if err == nil {
-		if err := os.WriteFile("outputs/embedding_input_s2.json", s2Bytes, 0600); err == nil {
-			slog.Debug("Saved corpus abstracts to outputs/embedding_input_s2.json")
-		}
-	}
 }
 
 func dotProduct(v1, v2 []float64) float64 {
@@ -184,14 +194,13 @@ func norm(v []float64) float64 {
 	return math.Sqrt(sum)
 }
 
-func normalize(v []float64) []float64 {
+func normalizeInPlace(v []float64) {
 	n := norm(v)
 	if n == 0 {
-		return make([]float64, len(v))
+		return
 	}
-	res := make([]float64, len(v))
-	for i, val := range v {
-		res[i] = val / n
+	inv := 1.0 / n
+	for i := range v {
+		v[i] *= inv
 	}
-	return res
 }

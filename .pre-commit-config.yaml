@@ -14,7 +14,6 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
-        args: [--unsafe] # Support custom yaml tags like ${oc.env:...}
       - id: check-added-large-files
         args: ['--maxkb=2000']
       - id: detect-private-key

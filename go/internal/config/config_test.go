@@ -1,4 +1,4 @@
-// Recommend new arxiv papers of your interest daily according to your Zotero library.
+// Recommend new arxiv papers of your interest weekly according to your Zotero library.
 // Copyright (C) 2026  Andreas Sagen
 
 // This program is free software: you can redistribute it and/or modify
@@ -17,284 +17,239 @@
 package config
 
 import (
+	"log/slog"
 	"os"
-	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/exTerEX/zotero-arxiv-daily/go/internal/debugtools"
 )
 
-const sampleBaseYAML = `
-zotero:
-  user_id: "123456"
-  api_key: "base-key"
-  include_path: ["2026/survey/**"]
-  ignore_path: null
-
-source:
-  arxiv:
-    category: ["cs.AI"]
-    include_cross_list: false
-
-email:
-  sender: "sender@example.com"
-  receiver: "receiver@example.com"
-  smtp_server: "smtp.example.com"
-  smtp_port: 587
-  sender_password: "password123"
-
-llm:
-  api:
-    key: "openai-key"
-    base_url: "https://api.openai.com/v1"
-  generation_kwargs:
-    model: "gpt-4o-mini"
-    max_tokens: 150
-  language: "English"
-
-reranker:
-  api:
-    key: "reranker-key"
-    base_url: "https://api.openai.com/v1"
-    model: "text-embedding-3-large"
-    batch_size: 64
-
-executor:
-  debug: false
-  send_empty: false
-  max_paper_num: 100
-  source: ["arxiv"]
-`
-
-const sampleCustomYAML = `
-zotero:
-  api_key: "${oc.env:TEST_ZOTERO_KEY,custom-key}"
-email:
-  smtp_port: ${oc.env:TEST_SMTP_PORT,465}
-`
-
-func TestExpandEnv(t *testing.T) {
-	t.Setenv("TEST_VAR", "expanded-value")
-
-	// Test standard env replacement
-	expanded := ExpandEnv("key: ${TEST_VAR}")
-	if expanded != "key: expanded-value" {
-		t.Errorf("expected 'key: expanded-value', got '%s'", expanded)
+func setMinimalValidEnv(t *testing.T) {
+	t.Helper()
+	// Clear relevant env vars for isolation.
+	for _, k := range []string{
+		"ZOTERO_ID", "ZOTERO_KEY", "ZOTERO_INCLUDE_PATH", "ZOTERO_IGNORE_PATH",
+		"SOURCES", "LOOKBACK_DAYS", "ARXIV_CATEGORIES", "ARXIV_INCLUDE_CROSS_LIST",
+		"BIORXIV_CATEGORIES", "MEDRXIV_CATEGORIES",
+		"SMTP_SERVER", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_SENDER", "SMTP_RECEIVER",
+		"LLM_API_KEY", "LLM_MODEL", "LLM_LANGUAGE", "LLM_RPM", "LLM_TPM", "LLM_RPD",
+		"EMBEDDING_API_KEY", "EMBEDDING_MODEL", "EMBEDDING_RPM", "EMBEDDING_TPM", "EMBEDDING_RPD",
+		"MAX_PAPER_NUM", "SEND_EMPTY", "PORT", "LOG_LEVEL", "RUN_TIMEOUT", "NO_EMAIL",
+	} {
+		orig, existed := os.LookupEnv(k)
+		_ = os.Unsetenv(k)
+		t.Cleanup(func() {
+			if existed {
+				_ = os.Setenv(k, orig)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
 	}
-
-	// Test oc.env syntax
-	expanded2 := ExpandEnv("key: ${oc.env:TEST_VAR}")
-	if expanded2 != "key: expanded-value" {
-		t.Errorf("expected 'key: expanded-value', got '%s'", expanded2)
-	}
-
-	// Test fallback default syntax (when env is missing)
-	expanded3 := ExpandEnv("key: ${oc.env:MISSING_VAR,default-val}")
-	if expanded3 != "key: default-val" {
-		t.Errorf("expected 'key: default-val', got '%s'", expanded3)
-	}
+	t.Setenv("ZOTERO_ID", "12345")
+	t.Setenv("ZOTERO_KEY", "zot-key")
+	t.Setenv("LLM_API_KEY", "llm-key")
+	t.Setenv("SMTP_SERVER", "smtp.example.com")
+	t.Setenv("SMTP_SENDER", "digest@example.com")
+	t.Setenv("SMTP_RECEIVER", "you@example.com")
 }
 
-func TestExpandEnv_NoRecursiveExpansion(t *testing.T) {
-	// A password or secret containing '${foo}' must NOT be re-evaluated as an env var template
-	t.Setenv("SPECIAL_PASSWORD", "p@ss${word}123")
-	t.Setenv("word", "SHOULD_NOT_BE_USED")
+func TestLoadFromEnvDefaults(t *testing.T) {
+	setMinimalValidEnv(t)
 
-	input := "password: ${oc.env:SPECIAL_PASSWORD}"
-	got := ExpandEnv(input)
-	want := "password: p@ss${word}123"
-	if got != want {
-		t.Errorf("ExpandEnv recursively expanded env var value.\nGot:  %q\nWant: %q", got, want)
-	}
-}
-
-func TestLoadConfigFromDir(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	err := os.WriteFile(filepath.Join(tmpDir, "base.yaml"), []byte(sampleBaseYAML), 0644)
+	t.Setenv("SMTP_PASSWORD", "test-pass")
+	cfg, err := LoadFromEnv()
 	if err != nil {
-		t.Fatalf("failed to write base.yaml: %v", err)
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	err = os.WriteFile(filepath.Join(tmpDir, "custom.yaml"), []byte(sampleCustomYAML), 0644)
-	if err != nil {
-		t.Fatalf("failed to write custom.yaml: %v", err)
+	if cfg.Executor.LookbackDays != 7 {
+		t.Errorf("LookbackDays = %d, want 7", cfg.Executor.LookbackDays)
 	}
-
-	cfg, err := LoadConfigFromDir(tmpDir)
-	if err != nil {
-		t.Fatalf("expected no error loading config, got %v", err)
+	if !reflect.DeepEqual(cfg.Executor.Sources, []string{"biorxiv"}) {
+		t.Errorf("Sources = %v, want [biorxiv]", cfg.Executor.Sources)
 	}
-
-	// Check if base parameters parsed correctly
-	if cfg.Zotero.UserID != "123456" {
-		t.Errorf("expected UserID '123456', got '%s'", cfg.Zotero.UserID)
+	if len(cfg.Source.Biorxiv.Categories) != 6 {
+		t.Errorf("expected 6 default biorxiv categories, got %v", cfg.Source.Biorxiv.Categories)
 	}
-
-	// Check if custom.yaml merged correctly and default values expanded
-	if cfg.Zotero.APIKey != "custom-key" {
-		t.Errorf("expected APIKey 'custom-key', got '%s'", cfg.Zotero.APIKey)
+	if cfg.Email.SMTPPort != 587 {
+		t.Errorf("SMTPPort = %d, want 587", cfg.Email.SMTPPort)
 	}
-
-	if cfg.Email.SMTPPort != 465 {
-		t.Errorf("expected SMTPPort 465, got %d", cfg.Email.SMTPPort)
+	if cfg.Email.SMTPUser != "digest@example.com" {
+		t.Errorf("SMTPUser fallback = %q, want digest@example.com", cfg.Email.SMTPUser)
 	}
-
-	// Check if missing required fields raises validation error
-	invalidYAML := `
-zotero:
-  user_id: "???"
-`
-	tmpDir2 := t.TempDir()
-	err = os.WriteFile(filepath.Join(tmpDir2, "base.yaml"), []byte(invalidYAML), 0644)
-	if err != nil {
-		t.Fatalf("failed to write invalid base.yaml: %v", err)
+	if cfg.Reranker.APIKey != "llm-key" {
+		t.Errorf("Reranker.APIKey fallback = %q, want llm-key", cfg.Reranker.APIKey)
 	}
-
-	_, err = LoadConfigFromDir(tmpDir2)
-	if err == nil {
-		t.Error("expected validation error due to '???' in user_id, got nil")
+	if cfg.LLM.Model != "gemini-3.8-flash" {
+		t.Errorf("LLM.Model = %q, want gemini-3.8-flash", cfg.LLM.Model)
 	}
-}
-
-func TestExpandEnv_NestedAndDecode(t *testing.T) {
-	t.Setenv("PORT_VAR", "587")
-	t.Setenv("DEBUG_VAR", "true")
-	t.Setenv("FALLBACK_VAL", "secondary")
-
-	// Test oc.decode with env var
-	expanded1 := ExpandEnv("port: ${oc.decode:${oc.env:PORT_VAR}}")
-	if expanded1 != "port: 587" {
-		t.Errorf("expected 'port: 587', got '%s'", expanded1)
+	if cfg.Reranker.Model != "gemini-embedding-2" {
+		t.Errorf("Reranker.Model = %q, want gemini-embedding-2", cfg.Reranker.Model)
 	}
-
-	// Test oc.decode with boolean
-	expanded2 := ExpandEnv("debug: ${oc.decode:${oc.env:DEBUG_VAR}}")
-	if expanded2 != "debug: true" {
-		t.Errorf("expected 'debug: true', got '%s'", expanded2)
+	if cfg.LLM.MaxTokens != 65536 {
+		t.Errorf("LLM.MaxTokens = %d, want 65536", cfg.LLM.MaxTokens)
 	}
-
-	// Test oc.decode with default
-	expanded3 := ExpandEnv("port: ${oc.decode:${oc.env:NONEXISTENT_PORT,465}}")
-	if expanded3 != "port: 465" {
-		t.Errorf("expected 'port: 465', got '%s'", expanded3)
+	if cfg.Reranker.BatchSize != 32 {
+		t.Errorf("Reranker.BatchSize = %d, want 32", cfg.Reranker.BatchSize)
 	}
-
-	// Test nested fallback ${PRIMARY,${SECONDARY}}
-	expanded4 := ExpandEnv("val: ${PRIMARY_UNSET,${FALLBACK_VAL}}")
-	if expanded4 != "val: secondary" {
-		t.Errorf("expected 'val: secondary', got '%s'", expanded4)
-	}
-}
-
-func TestRateLimitConfigParsing(t *testing.T) {
-	rateLimitYAML := `
-zotero:
-  user_id: "123"
-  api_key: "key"
-llm:
-  rate_limit:
-    rpm: 15
-    tpm: 250000
-    rpd: 500
-reranker:
-  rate_limit:
-    rpm: 100
-    tpm: 30000
-    rpd: 1000
-`
-	tmpDir := t.TempDir()
-	err := os.WriteFile(filepath.Join(tmpDir, "config.yaml"), []byte(rateLimitYAML), 0644)
-	if err != nil {
-		t.Fatalf("failed to write config.yaml: %v", err)
-	}
-
-	cfg, err := LoadConfigFromDir(tmpDir)
-	if err != nil {
-		t.Fatalf("unexpected error loading config: %v", err)
-	}
-
-	if cfg.LLM.RateLimit.RPM != 15 || cfg.LLM.RateLimit.TPM != 250000 || cfg.LLM.RateLimit.RPD != 500 {
+	if cfg.LLM.RateLimit.RPM != 5 || cfg.LLM.RateLimit.TPM != 250000 || cfg.LLM.RateLimit.RPD != 20 {
 		t.Errorf("unexpected LLM rate limits: %+v", cfg.LLM.RateLimit)
 	}
 	if cfg.Reranker.RateLimit.RPM != 100 || cfg.Reranker.RateLimit.TPM != 30000 || cfg.Reranker.RateLimit.RPD != 1000 {
 		t.Errorf("unexpected Reranker rate limits: %+v", cfg.Reranker.RateLimit)
 	}
+	if cfg.Executor.MaxPaperNum != 100 {
+		t.Errorf("MaxPaperNum = %d, want 100", cfg.Executor.MaxPaperNum)
+	}
+	if cfg.Runtime.Port != 8080 {
+		t.Errorf("Port = %d, want 8080", cfg.Runtime.Port)
+	}
+	if cfg.Runtime.LogLevel != slog.LevelInfo {
+		t.Errorf("LogLevel = %v, want info", cfg.Runtime.LogLevel)
+	}
+	if cfg.Runtime.RunTimeout != 55*time.Minute {
+		t.Errorf("RunTimeout = %v, want 55m", cfg.Runtime.RunTimeout)
+	}
 }
 
-func TestConfigFallbacks(t *testing.T) {
-	t.Setenv("LLM_BASE_URL", "https://custom.llm.api/v1")
-	t.Setenv("LLM_MODEL", "custom-llm-model")
-	t.Setenv("EMBEDDING_BASE_URL", "https://custom.embedding.api/v1")
-	t.Setenv("EMBEDDING_MODEL", "custom-emb-model")
-	t.Setenv("SMTP_PORT", "2525")
-	t.Setenv("SMTP_SERVER", "mail.fallback.org")
-	t.Setenv("SMTP_SENDER", "bot@fallback.org")
-	t.Setenv("SMTP_RECEIVER", "user@fallback.org")
-	t.Setenv("SMTP_PASSWORD", "secret123")
+func TestLoadFromEnvOverrides(t *testing.T) {
+	setMinimalValidEnv(t)
+	t.Setenv("SOURCES", " arXiv , BioRxiv, medrxiv ")
+	t.Setenv("ARXIV_CATEGORIES", "cs.AI, cs.LG")
+	t.Setenv("ARXIV_INCLUDE_CROSS_LIST", "true")
+	t.Setenv("BIORXIV_CATEGORIES", "genomics, bioinformatics")
+	t.Setenv("MEDRXIV_CATEGORIES", "neurology")
+	t.Setenv("ZOTERO_INCLUDE_PATH", "2026/**, ml/*")
+	t.Setenv("ZOTERO_IGNORE_PATH", "archive/**")
+	t.Setenv("LOOKBACK_DAYS", "14")
+	t.Setenv("SMTP_PORT", "465")
+	t.Setenv("SMTP_USERNAME", "smtp-user")
+	t.Setenv("SMTP_PASSWORD", "smtp-pass")
+	t.Setenv("EMBEDDING_API_KEY", "emb-key")
+	t.Setenv("LLM_RPM", "0")
+	t.Setenv("EMBEDDING_RPD", "0")
+	t.Setenv("SEND_EMPTY", "true")
+	t.Setenv("MAX_PAPER_NUM", "50")
+	t.Setenv("PORT", "9090")
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("RUN_TIMEOUT", "40m")
 
-	minimalYAML := `
-zotero:
-  user_id: "123"
-  api_key: "key"
-`
-	tmpDir := t.TempDir()
-	p := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(p, []byte(minimalYAML), 0644); err != nil {
-		t.Fatalf("failed to write config.yaml: %v", err)
-	}
-
-	cfg, err := LoadConfigFromFile(p)
+	cfg, err := LoadFromEnv()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if cfg.LLM.API.BaseURL != "https://custom.llm.api/v1" {
-		t.Errorf("expected LLM base URL from env fallback, got %q", cfg.LLM.API.BaseURL)
+	if !reflect.DeepEqual(cfg.Executor.Sources, []string{"arxiv", "biorxiv", "medrxiv"}) {
+		t.Errorf("Sources = %v", cfg.Executor.Sources)
 	}
-	if cfg.LLM.GenerationKwargs.Model != "custom-llm-model" {
-		t.Errorf("expected LLM model from env fallback, got %q", cfg.LLM.GenerationKwargs.Model)
+	if !reflect.DeepEqual(cfg.Source.Arxiv.Categories, []string{"cs.AI", "cs.LG"}) || !cfg.Source.Arxiv.IncludeCrossList {
+		t.Errorf("unexpected arxiv config: %+v", cfg.Source.Arxiv)
 	}
-	if cfg.Reranker.API.BaseURL != "https://custom.embedding.api/v1" {
-		t.Errorf("expected Reranker base URL from env fallback, got %q", cfg.Reranker.API.BaseURL)
+	if !reflect.DeepEqual(cfg.Source.Biorxiv.Categories, []string{"genomics", "bioinformatics"}) {
+		t.Errorf("unexpected biorxiv config: %+v", cfg.Source.Biorxiv)
 	}
-	if cfg.Reranker.API.Model != "custom-emb-model" {
-		t.Errorf("expected Reranker model from env fallback, got %q", cfg.Reranker.API.Model)
+	if !reflect.DeepEqual(cfg.Source.Medrxiv.Categories, []string{"neurology"}) {
+		t.Errorf("unexpected medrxiv config: %+v", cfg.Source.Medrxiv)
 	}
-	if cfg.Email.SMTPPort != 2525 {
-		t.Errorf("expected SMTPPort 2525 from env fallback, got %d", cfg.Email.SMTPPort)
+	if !reflect.DeepEqual(cfg.Zotero.IncludePath, []string{"2026/**", "ml/*"}) {
+		t.Errorf("unexpected include paths: %v", cfg.Zotero.IncludePath)
 	}
-	if cfg.Email.SMTPServer != "mail.fallback.org" {
-		t.Errorf("expected SMTPServer 'mail.fallback.org', got %q", cfg.Email.SMTPServer)
+	if !reflect.DeepEqual(cfg.Zotero.IgnorePath, []string{"archive/**"}) {
+		t.Errorf("unexpected ignore paths: %v", cfg.Zotero.IgnorePath)
 	}
-	if cfg.Email.Sender != "bot@fallback.org" {
-		t.Errorf("expected Sender 'bot@fallback.org', got %q", cfg.Email.Sender)
+	if cfg.Executor.LookbackDays != 14 {
+		t.Errorf("LookbackDays = %d, want 14", cfg.Executor.LookbackDays)
 	}
-	if cfg.Email.Receiver != "user@fallback.org" {
-		t.Errorf("expected Receiver 'user@fallback.org', got %q", cfg.Email.Receiver)
+	if cfg.Email.SMTPPort != 465 || cfg.Email.SMTPUser != "smtp-user" || cfg.Email.SenderPassword != "smtp-pass" {
+		t.Errorf("unexpected email config: %+v", cfg.Email)
 	}
-	if cfg.Email.SenderPassword != "secret123" {
-		t.Errorf("expected SenderPassword 'secret123', got %q", cfg.Email.SenderPassword)
+	if cfg.Reranker.APIKey != "emb-key" {
+		t.Errorf("Reranker.APIKey = %q, want emb-key", cfg.Reranker.APIKey)
+	}
+	// Explicit "0" disables rate limit while unset keeps default.
+	if cfg.LLM.RateLimit.RPM != 0 || cfg.LLM.RateLimit.TPM != 250000 {
+		t.Errorf("unexpected LLM rate limits: %+v", cfg.LLM.RateLimit)
+	}
+	if cfg.Reranker.RateLimit.RPD != 0 || cfg.Reranker.RateLimit.RPM != 100 {
+		t.Errorf("unexpected Reranker rate limits: %+v", cfg.Reranker.RateLimit)
+	}
+	if !cfg.Executor.SendEmpty || cfg.Executor.MaxPaperNum != 50 {
+		t.Errorf("unexpected executor config: %+v", cfg.Executor)
+	}
+	if cfg.Runtime.Port != 9090 || cfg.Runtime.LogLevel != slog.LevelDebug || cfg.Runtime.RunTimeout != 40*time.Minute {
+		t.Errorf("unexpected runtime config: %+v", cfg.Runtime)
 	}
 }
 
-func TestGetEnvAsBool(t *testing.T) {
-	t.Setenv("TEST_BOOL_TRUE", "true")
-	t.Setenv("TEST_BOOL_1", "1")
-	t.Setenv("TEST_BOOL_FALSE", "false")
-	t.Setenv("TEST_BOOL_INVALID", "invalid")
+func TestLoadFromEnvValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+	}{
+		{"missing ZOTERO_ID", map[string]string{"ZOTERO_ID": ""}, "ZOTERO_ID"},
+		{"missing ZOTERO_KEY", map[string]string{"ZOTERO_KEY": ""}, "ZOTERO_KEY"},
+		{"missing LLM_API_KEY", map[string]string{"LLM_API_KEY": ""}, "LLM_API_KEY"},
+		{"invalid SMTP_PORT", map[string]string{"SMTP_PORT": "99999"}, "SMTP_PORT"},
+		{"non-numeric PORT", map[string]string{"PORT": "abc"}, "PORT"},
+		{"invalid LOOKBACK_DAYS", map[string]string{"LOOKBACK_DAYS": "0"}, "LOOKBACK_DAYS"},
+		{"invalid bool", map[string]string{"SEND_EMPTY": "maybe"}, "SEND_EMPTY"},
+		{"invalid duration", map[string]string{"RUN_TIMEOUT": "forever"}, "RUN_TIMEOUT"},
+		{"invalid LOG_LEVEL", map[string]string{"LOG_LEVEL": "verbose"}, "LOG_LEVEL"},
+		{"unknown source", map[string]string{"SOURCES": "chemrxiv"}, "unsupported source"},
+		{"arxiv missing categories", map[string]string{"SOURCES": "arxiv"}, "ARXIV_CATEGORIES"},
+		{"medrxiv missing categories", map[string]string{"SOURCES": "medrxiv"}, "MEDRXIV_CATEGORIES"},
+		{"biorxiv empty categories", map[string]string{"SOURCES": "biorxiv", "BIORXIV_CATEGORIES": ""}, "BIORXIV_CATEGORIES"},
+		{"negative rate limit", map[string]string{"LLM_RPM": "-1"}, "LLM_RPM"},
+	}
 
-	if !GetEnvAsBool("TEST_BOOL_TRUE", false) {
-		t.Errorf("expected true for 'true'")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setMinimalValidEnv(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			_, err := LoadFromEnv()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tt.wantErr)
+			}
+		})
 	}
-	if !GetEnvAsBool("TEST_BOOL_1", false) {
-		t.Errorf("expected true for '1'")
+}
+
+func TestLoadFromEnvUnauthSMTPSkipsUserFallback(t *testing.T) {
+	setMinimalValidEnv(t)
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if GetEnvAsBool("TEST_BOOL_FALSE", true) {
-		t.Errorf("expected false for 'false'")
+	if cfg.Email.SMTPUser != "" {
+		t.Errorf("expected empty SMTPUser when SMTP_PASSWORD is unset, got %q", cfg.Email.SMTPUser)
 	}
-	if !GetEnvAsBool("TEST_BOOL_UNSET", true) {
-		t.Errorf("expected default true for unset var")
-	}
-	if !GetEnvAsBool("TEST_BOOL_INVALID", true) {
-		t.Errorf("expected default true for invalid var")
+}
+
+func TestLoadFromEnvSuppressEmail(t *testing.T) {
+	setMinimalValidEnv(t)
+	t.Setenv("SMTP_SERVER", "")
+	t.Setenv("SMTP_SENDER", "")
+	t.Setenv("SMTP_RECEIVER", "")
+	t.Setenv("NO_EMAIL", "true")
+
+	_, err := LoadFromEnv()
+	if debugtools.Enabled {
+		if err != nil {
+			t.Errorf("debug build with NO_EMAIL=true should skip SMTP validation, got: %v", err)
+		}
+	} else {
+		if err == nil || !strings.Contains(err.Error(), "SMTP_SERVER") {
+			t.Errorf("prod build should still require SMTP_SERVER, got: %v", err)
+		}
 	}
 }
