@@ -14,23 +14,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
-      - name: Update keep-alive file
+      - name: Update keep-alive branch
         run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          keepalive_ref="$(git ls-remote --heads origin keep-alive)"
+          if [ -n "$keepalive_ref" ]; then
+            git fetch --depth=1 origin keep-alive
+            git checkout -B keep-alive FETCH_HEAD
+          else
+            git checkout --orphan keep-alive
+            git rm -rf .
+          fi
+
           mkdir -p .github
           echo "Last run: $(date -u +'%Y-%m-%d %H:%M:%S UTC')" > .github/keep-alive.txt
           echo "This file is automatically updated to keep the repository active and prevent GitHub Actions from disabling scheduled workflows." >> .github/keep-alive.txt
 
-      - name: Commit and push if changed
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add .github/keep-alive.txt
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
             git commit -m "chore: update keep-alive timestamp [skip ci]"
-            git push
+            git push origin HEAD:refs/heads/keep-alive
           fi
